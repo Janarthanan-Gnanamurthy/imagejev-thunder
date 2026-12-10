@@ -514,8 +514,27 @@ class VDM(nn.Module):
         those language-tower layers for the calibrator and does not change the
         loss.
         """
+        mm_token_type_ids = (input_ids == self.image_token_id).to(torch.int32)
         mask = attention_mask
         if attention_mode == "bidirectional":
+            # Compute 3-D M-RoPE position_ids from the 2-D padding mask BEFORE
+            # expanding attention_mask to a 4-D bidirectional mask, since
+            # Qwen3VLModel.get_rope_index indexes attention_mask as [B, S].
+            if position_ids is None:
+                if hasattr(self.vl_model, "compute_3d_position_ids"):
+                    position_ids = self.vl_model.compute_3d_position_ids(
+                        input_ids=input_ids,
+                        inputs_embeds=None,
+                        image_grid_thw=image_grid_thw,
+                        attention_mask=attention_mask,
+                        mm_token_type_ids=mm_token_type_ids,
+                    )
+                else:
+                    position_ids, _ = self.vl_model.get_rope_index(
+                        input_ids,
+                        image_grid_thw=image_grid_thw,
+                        attention_mask=attention_mask,
+                    )
             mask = _bidirectional_additive(attention_mask, self.dtype)
         handles = []
         captured: dict[int, torch.Tensor] = {}
@@ -536,7 +555,7 @@ class VDM(nn.Module):
                     input_ids=input_ids,
                     pixel_values=pixel_values,
                     image_grid_thw=image_grid_thw,
-                    mm_token_type_ids=(input_ids == self.image_token_id).to(torch.int32),
+                    mm_token_type_ids=mm_token_type_ids,
                     position_ids=position_ids,
                     attention_mask=mask,
                     use_cache=False,
