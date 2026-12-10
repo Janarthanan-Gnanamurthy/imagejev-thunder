@@ -81,8 +81,13 @@ def save_image(image, path: str) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
     if os.path.isfile(path) and os.path.getsize(path) > 0:
         return
-    if not isinstance(image, Image.Image):
-        image = Image.open(io.BytesIO(image["bytes"]))
+    if isinstance(image, (bytes, bytearray)):
+        image = Image.open(io.BytesIO(image))
+    elif isinstance(image, dict):
+        raw = image.get("bytes")
+        image = Image.open(io.BytesIO(raw)) if raw else Image.open(image["path"])
+    elif not isinstance(image, Image.Image):
+        image = Image.open(image)
     image = image.convert("RGB")
     image.save(path, quality=90)
 
