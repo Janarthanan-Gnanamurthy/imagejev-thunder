@@ -1,6 +1,6 @@
-# General visual decisions
+# Next model after visual-jev-4b-raw
 
-Next project after [visual-jev-4b-raw](https://github.com/Janarthanan-Gnanamurthy/visual-jev-4b-raw). That adapter reproduces Visual Jev on GQA and SNLI-VE. It is not yet a general visual decision model. [H2O-Lightning-4B](https://huggingface.co/h2oai/h2o-lightning-4b) and the [ImageJevBench](https://benchmarkheaven.com/image-jev-bench) leaders are the target.
+Follow-on to [visual-jev-4b-raw](https://github.com/Janarthanan-Gnanamurthy/visual-jev-4b-raw). That adapter reproduces Visual Jev on GQA and SNLI-VE. [H2O-Lightning-4B](https://huggingface.co/h2oai/h2o-lightning-4b) and the [ImageJevBench](https://benchmarkheaven.com/image-jev-bench) leaders are the target.
 
 The plan is in [PLAN.md](PLAN.md). Update the status table in this file on every push so the repo is the log.
 
@@ -8,7 +8,8 @@ The plan is in [PLAN.md](PLAN.md). Update the status table in this file on every
 
 | Date | What changed | Evidence |
 |---|---|---|
-| 2026-12-10 | Project opened. Baseline is the seed-0 Visual Jev adapter. No ImageJevBench score yet. | [visual-jev-4b-raw](https://huggingface.co/Janarthanan-Gnanamurthy/visual-jev-4b-raw) |
+| 2026-12-10 | Project opened. Baseline is the seed-0 Visual Jev adapter. | [visual-jev-4b-raw](https://huggingface.co/Janarthanan-Gnanamurthy/visual-jev-4b-raw) |
+| 2026-12-10 | ImageJevBench submission sent for that adapter. Results are expected in a few weeks. | Submitted at benchmarkheaven.com. Score not back yet. |
 
 ## Baseline
 
@@ -21,7 +22,7 @@ Seed 0, answer-supervised LoRA on `Qwen/Qwen3-VL-4B-Instruct`, 3,000 steps, one 
 | TextVQA, K=8 | 0.974 | 0.971 | 0.975 |
 | TallyQA short | 0.353 | 0.349 | 0.345 |
 
-ImageJevBench v0.3 places H2O-Lightning-4B v1.4.1 at capability 66.2. That number is accuracy plus calibration on documents, screenshots, charts, and counting. Our adapter has not been measured there.
+ImageJevBench v0.3 places H2O-Lightning-4B v1.4.1 at capability 66.2. That number is accuracy plus calibration on documents, screenshots, charts, and counting. `visual-jev-4b-raw` was submitted on 10 Dec 2026. The score is not back yet. The board said it will take a few weeks.
 
 ## How to track
 

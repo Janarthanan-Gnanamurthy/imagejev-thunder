@@ -18,11 +18,11 @@ Their training questions and weights are private. Copying the recipe without the
 
 ## Phase 0 — measure the throne
 
-Submit `Janarthanan-Gnanamurthy/visual-jev-4b-raw` at [benchmarkheaven.com/submit](https://benchmarkheaven.com/submit) for ImageJevBench. The sealed questions are not public, so this is the only honest baseline.
+`Janarthanan-Gnanamurthy/visual-jev-4b-raw` was submitted to ImageJevBench on 10 Dec 2026. The sealed questions are not public, so their run is the only honest baseline. They said the result will take a few weeks.
 
-Record capability, intelligence, calibration, and the note they attach about latency. Put the numbers in the README status table.
+When the score arrives, record capability, intelligence, calibration, and the latency note in the README status table.
 
-Done when the board, or their reply, has a score for this adapter.
+Submitted. Waiting on the number.
 
 ## Phase 1 — a broader public corpus
 
@@ -65,7 +65,7 @@ Done when the new capability score is on the board and is higher than the Phase 
 
 ## Order of work
 
-1. Submit the current adapter and write down the score.
+1. Submission is in. Write down the score when it arrives. Corpus work can start during the wait.
 2. Collect and audit the broader corpus.
 3. Train once.
 4. Calibrate.
