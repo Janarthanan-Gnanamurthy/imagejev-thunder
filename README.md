@@ -12,6 +12,7 @@ The plan is in [PLAN.md](PLAN.md). Update the status table in this file on every
 | 2026-12-10 | ImageJevBench submission sent for that adapter. Results are expected in a few weeks. | Submitted at benchmarkheaven.com. Score not back yet. |
 | 2026-12-10 | Slice 1 builder added. It writes ScienceQA and numeric ChartQA onto Google Drive from Colab. | `build_drive_slice.ipynb` |
 | 2026-12-10 | Rewrote corpus pipeline for ImageJevBench: 19 Parquet sources + derived legibility scores + tar-sharded Drive storage + image-isolated train/calib/lockbox splits + Colab SSD stager. | [CORPUS_PLAN.md](CORPUS_PLAN.md), `corpus/` |
+| 2026-12-10 | Built `corpus_v2` onto Google Drive (175,641 train / 3,000 calib / 4,000 lockbox across all 8 use cases & 3 qtypes, 0 overlap) and added Colab L4 training + calibration pipeline. | `train_thunder.ipynb`, `training/` |
 
 ## Baseline
 
@@ -31,10 +32,7 @@ ImageJevBench v0.3 places H2O-Lightning-4B v1.4.1 at capability 66.2. That numbe
 Colab builds the corpus onto `MyDrive/imagejev-thunder/corpus_v2` using tar-sharded image archives (`sources/*/images_*.tar`) and image-isolated manifests (`manifests/train.jsonl`, `calib.jsonl`, `lockbox.jsonl`). See [CORPUS_PLAN.md](CORPUS_PLAN.md) for the full source mix, anti-leakage design, and Colab training workflow.
 
 1. **Build on Colab (CPU runtime)**: open `build_drive_slice.ipynb` and run it (`PROFILE="smoke"`, `"medium"`, or `"full"`). Resumes automatically per source via `done.json`.
-2. **Stage before L4 training**: unpack tar shards onto Colab's local NVMe SSD in ~45s so PyTorch never stalls on Drive FUSE:
-   ```bash
-   python corpus/stage_from_drive.py --drive /content/drive/MyDrive/imagejev-thunder/corpus_v2 --local /content/corpus_local
-   ```
+2. **Stage + train + calibrate on Colab L4 GPU**: open `train_thunder.ipynb` (wraps `training/run_train.py` and `training/eval_and_calibrate.py`). It unpacks Drive `.tar` shards to `/content/corpus_local` in ~45s, optionally adds GQA + SNLI-VE replay anchors, trains `Qwen/Qwen3-VL-4B-Instruct` LoRA with the Lightning routine (`--save_every 500` to Drive with `--auto-resume`), and fits per-`(qtype, K)` temperature scaling on `calib.jsonl` before scoring `lockbox.jsonl`.
 
 ## How to track
 
