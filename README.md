@@ -11,6 +11,7 @@ The plan is in [PLAN.md](PLAN.md). Update the status table in this file on every
 | 2026-12-10 | Project opened. Baseline is the seed-0 Visual Jev adapter. | [visual-jev-4b-raw](https://huggingface.co/Janarthanan-Gnanamurthy/visual-jev-4b-raw) |
 | 2026-12-10 | ImageJevBench submission sent for that adapter. Results are expected in a few weeks. | Submitted at benchmarkheaven.com. Score not back yet. |
 | 2026-12-10 | Slice 1 builder added. It writes ScienceQA and numeric ChartQA onto Google Drive from Colab. | `build_drive_slice.ipynb` |
+| 2026-12-10 | Rewrote corpus pipeline for ImageJevBench: 19 Parquet sources + derived legibility scores + tar-sharded Drive storage + image-isolated train/calib/lockbox splits + Colab SSD stager. | [CORPUS_PLAN.md](CORPUS_PLAN.md), `corpus/` |
 
 ## Baseline
 
@@ -27,9 +28,13 @@ ImageJevBench v0.3 places H2O-Lightning-4B v1.4.1 at capability 66.2. That numbe
 
 ## Training data
 
-Colab writes the training set to `MyDrive/imagejev-thunder`. This laptop does not have Google Drive installed, so the builder runs there.
+Colab builds the corpus onto `MyDrive/imagejev-thunder/corpus_v2` using tar-sharded image archives (`sources/*/images_*.tar`) and image-isolated manifests (`manifests/train.jsonl`, `calib.jsonl`, `lockbox.jsonl`). See [CORPUS_PLAN.md](CORPUS_PLAN.md) for the full source mix, anti-leakage design, and Colab training workflow.
 
-Open `build_drive_slice.ipynb` in Colab and run it. The output is `work/slice1_train.jsonl` plus `images/`. Slice 1 is ScienceQA image choices (yes/no items are marked noul) and ChartQA numeric answers turned into score questions. GQA and SNLI-VE replay is not in this slice yet.
+1. **Build on Colab (CPU runtime)**: open `build_drive_slice.ipynb` and run it (`PROFILE="smoke"`, `"medium"`, or `"full"`). Resumes automatically per source via `done.json`.
+2. **Stage before L4 training**: unpack tar shards onto Colab's local NVMe SSD in ~45s so PyTorch never stalls on Drive FUSE:
+   ```bash
+   python corpus/stage_from_drive.py --drive /content/drive/MyDrive/imagejev-thunder/corpus_v2 --local /content/corpus_local
+   ```
 
 ## How to track
 
