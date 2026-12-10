@@ -13,9 +13,10 @@ import os
 import random
 import re
 import tarfile
+import time
 from typing import Any, Callable
 
-from datasets import load_dataset
+from datasets import Image as HFImage, Sequence, load_dataset
 
 from corpus.cauldron import (
     parse_cauldron_mc,
@@ -72,9 +73,48 @@ class BuildContext:
 
 
 def _load_hf(repo: str, config: str | None, split: str, streaming: bool):
-    if config:
-        return load_dataset(repo, config, split=split, streaming=streaming)
-    return load_dataset(repo, split=split, streaming=streaming)
+    ds = (
+        load_dataset(repo, config, split=split, streaming=streaming)
+        if config
+        else load_dataset(repo, split=split, streaming=streaming)
+    )
+    # Keep images as raw compressed bytes so duplicate shared images (e.g. DocVQA,
+    # RICO-ScreenQA, ChartQA) hit SourceImageStore._raw_cache WITHOUT PIL decoding!
+    feats = getattr(ds, "features", None) or {}
+    try:
+        if "image" in feats:
+            ds = ds.cast_column("image", HFImage(decode=False))
+        elif "images" in feats:
+            ds = ds.cast_column("images", Sequence(HFImage(decode=False)))
+    except Exception:
+        pass
+    return ds
+
+
+class _Progress:
+    """Lightweight periodic stdout heartbeat so large streaming sources never look stuck."""
+
+    def __init__(self, source: str, target: int, every_sec: float = 12.0, every_n: int = 500) -> None:
+        self.source = source
+        self.target = target
+        self.every_sec = every_sec
+        self.every_n = every_n
+        self.t0 = time.time()
+        self.last_t = self.t0
+        self.last_n = 0
+
+    def tick(self, count: int, store: SourceImageStore, phase: str = "scan") -> None:
+        now = time.time()
+        if (count - self.last_n >= self.every_n) or (now - self.last_t >= self.every_sec):
+            tgt = f"/{self.target:,}" if self.target else ""
+            rate = count / max(0.1, now - self.t0)
+            print(
+                f"  [{self.source}] {phase}={count:,}{tgt} unique_imgs={store.unique_images:,} "
+                f"cache_hits={store.raw_cache_hits:,} ({rate:.1f}/s, {now - self.t0:.0f}s)",
+                flush=True,
+            )
+            self.last_t = now
+            self.last_n = count
 
 
 def _balance_yesno_rows(rows: list[dict[str, Any]], limit: int, seed: int) -> list[dict[str, Any]]:
@@ -256,6 +296,7 @@ def _emit_numeric_or_choice(
 # ---------------------------------------------------------------------------
 def build_scienceqa(ctx: BuildContext, limit: int) -> list[dict[str, Any]]:
     ds = _load_hf("derek-thomas/ScienceQA", None, "train", ctx.streaming)
+    prog = _Progress(ctx.source, limit)
     rows: list[dict[str, Any]] = []
     for i, r in enumerate(ds):
         if limit and len(rows) >= limit:
@@ -307,6 +348,7 @@ def build_scienceqa(ctx: BuildContext, limit: int) -> list[dict[str, Any]]:
         )
         if item:
             rows.append(item)
+            prog.tick(len(rows), ctx.store, "rows")
     return rows
 
 
@@ -315,6 +357,7 @@ def build_scienceqa(ctx: BuildContext, limit: int) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 def build_aokvqa(ctx: BuildContext, limit: int) -> list[dict[str, Any]]:
     ds = _load_hf("HuggingFaceM4/A-OKVQA", None, "train", ctx.streaming)
+    prog = _Progress(ctx.source, limit)
     rows: list[dict[str, Any]] = []
     for i, r in enumerate(ds):
         if limit and len(rows) >= limit:
@@ -347,6 +390,7 @@ def build_aokvqa(ctx: BuildContext, limit: int) -> list[dict[str, Any]]:
         )
         if item:
             rows.append(item)
+            prog.tick(len(rows), ctx.store, "rows")
     return rows
 
 
@@ -355,7 +399,8 @@ def build_aokvqa(ctx: BuildContext, limit: int) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 def build_chartqa(ctx: BuildContext, limit: int) -> list[dict[str, Any]]:
     ds = _load_hf("HuggingFaceM4/ChartQA", None, "train", ctx.streaming)
-    scan_cap = max(int(limit * 2.2), 180) if limit else 0
+    scan_cap = max(int(limit * 1.45), 180) if limit else 0
+    prog = _Progress(ctx.source, scan_cap)
     pool = TemplateShapePool()
     buffered: list[tuple[str, str, str, str, str, int]] = []
     for i, r in enumerate(ds):
@@ -375,6 +420,7 @@ def build_chartqa(ctx: BuildContext, limit: int) -> list[dict[str, Any]]:
         img_id, rel_path, _ = stored
         pool.add(q, ans)
         buffered.append((img_id, rel_path, str(i), q, ans, int(r.get("human_or_machine", 0))))
+        prog.tick(len(buffered), ctx.store)
 
     rows: list[dict[str, Any]] = []
     for img_id, rel_path, qid, q, ans, hm in buffered:
@@ -401,7 +447,8 @@ def build_chartqa(ctx: BuildContext, limit: int) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 def build_docvqa(ctx: BuildContext, limit: int) -> list[dict[str, Any]]:
     ds = _load_hf("HuggingFaceM4/DocumentVQA", None, "train", ctx.streaming)
-    scan_cap = max(int(limit * 2.0), 180) if limit else 0
+    scan_cap = max(int(limit * 1.4), 180) if limit else 0
+    prog = _Progress(ctx.source, scan_cap)
     pool = TemplateShapePool()
     buffered: list[tuple[str, str, str, str, str, list[str]]] = []
     for i, r in enumerate(ds):
@@ -421,6 +468,7 @@ def build_docvqa(ctx: BuildContext, limit: int) -> list[dict[str, Any]]:
         pool.add(q, gold)
         qtypes_meta = [str(x) for x in (r.get("question_types") or [])]
         buffered.append((img_id, rel_path, str(r.get("questionId") or i), q, gold, qtypes_meta))
+        prog.tick(len(buffered), ctx.store)
 
     rows: list[dict[str, Any]] = []
     for img_id, rel_path, qid, q, gold, qtypes_meta in buffered:
@@ -485,6 +533,7 @@ def build_cord_v2(ctx: BuildContext, limit: int) -> list[dict[str, Any]]:
     ds = _load_hf("naver-clova-ix/cord-v2", None, "train", ctx.streaming)
     # Each receipt yields ~4-5 questions; cap scanned receipts tightly for small limits
     receipt_cap = max(int(limit // 2) + 15, 25) if limit else 0
+    prog = _Progress(ctx.source, receipt_cap, every_n=100)
     all_item_names: list[str] = []
     parsed_receipts: list[tuple[str, str, int, dict[str, Any]]] = []
     for i, r in enumerate(ds):
@@ -507,6 +556,7 @@ def build_cord_v2(ctx: BuildContext, limit: int) -> list[dict[str, Any]]:
                 if 2 <= len(nm) <= 45:
                     all_item_names.append(nm)
         parsed_receipts.append((img_id, rel_path, i, gt))
+        prog.tick(len(parsed_receipts), ctx.store, "receipts")
 
     unique_names = list(dict.fromkeys(all_item_names))
     rows: list[dict[str, Any]] = []
@@ -680,7 +730,8 @@ def build_cord_v2(ctx: BuildContext, limit: int) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 def build_rico_screenqa(ctx: BuildContext, limit: int) -> list[dict[str, Any]]:
     ds = _load_hf("bevaya/RICO-ScreenQA", None, "train", ctx.streaming)
-    scan_cap = max(int(limit * 2.0), 180) if limit else 0
+    scan_cap = max(int(limit * 1.45), 180) if limit else 0
+    prog = _Progress(ctx.source, scan_cap)
     pool = TemplateShapePool()
     buffered: list[tuple[str, str, str, str, str]] = []
     for i, r in enumerate(ds):
@@ -707,6 +758,7 @@ def build_rico_screenqa(ctx: BuildContext, limit: int) -> list[dict[str, Any]]:
         img_id, rel_path, _ = stored
         pool.add(q, ans)
         buffered.append((img_id, rel_path, f"{r.get('screen_id', i)}_{i}", q, ans))
+        prog.tick(len(buffered), ctx.store)
 
     rows: list[dict[str, Any]] = []
     for img_id, rel_path, qid, q, ans in buffered:
@@ -738,6 +790,7 @@ def _iter_cauldron_mc(
     limit: int,
 ) -> list[dict[str, Any]]:
     ds = _load_hf("HuggingFaceM4/the_cauldron", subset, "train", ctx.streaming)
+    prog = _Progress(ctx.source, limit)
     rows: list[dict[str, Any]] = []
     for i, r in enumerate(ds):
         if limit and len(rows) >= limit:
@@ -784,6 +837,7 @@ def _iter_cauldron_mc(
             )
             if it:
                 rows.append(it)
+                prog.tick(len(rows), ctx.store, "rows")
     return _balance_yesno_rows(rows, limit, ctx.seed)
 
 
@@ -799,6 +853,7 @@ def _iter_cauldron_yesno(
     ds = _load_hf("HuggingFaceM4/the_cauldron", subset, "train", ctx.streaming)
     # Scan extra rows so ~50/50 Yes/No balancing hits the requested limit even on skewed datasets (e.g. hateful_memes)
     raw_cap = int(limit * 2.6) if limit else 0
+    prog = _Progress(ctx.source, raw_cap)
     rows: list[dict[str, Any]] = []
     for i, r in enumerate(ds):
         if raw_cap and len(rows) >= raw_cap:
@@ -839,6 +894,7 @@ def _iter_cauldron_yesno(
             )
             if it:
                 rows.append(it)
+                prog.tick(len(rows), ctx.store, "rows")
     return _balance_yesno_rows(rows, limit, ctx.seed)
 
 
@@ -854,7 +910,8 @@ def _iter_cauldron_extractive(
     split_ctx: bool = False,
 ) -> list[dict[str, Any]]:
     ds = _load_hf("HuggingFaceM4/the_cauldron", subset, "train", ctx.streaming)
-    scan_cap = max(int(limit * 2.0), 180) if limit else 0
+    scan_cap = max(int(limit * 1.45), 180) if limit else 0
+    prog = _Progress(ctx.source, scan_cap)
     pool = TemplateShapePool()
     buffered: list[tuple[str, str, str, str, str, str]] = []
     for i, r in enumerate(ds):
@@ -893,6 +950,7 @@ def _iter_cauldron_extractive(
         for t_idx, s_ctx, q, ans in turns_to_use:
             pool.add(q, ans)
             buffered.append((img_id, rel_path, f"{i}_{t_idx}", s_ctx, q, ans))
+            prog.tick(len(buffered), ctx.store)
 
     rows: list[dict[str, Any]] = []
     for img_id, rel_path, qid, s_ctx, q, ans in buffered:
@@ -984,6 +1042,7 @@ def build_tat_qa(ctx: BuildContext, limit: int) -> list[dict[str, Any]]:
 
 def build_finqa(ctx: BuildContext, limit: int) -> list[dict[str, Any]]:
     ds = _load_hf("HuggingFaceM4/the_cauldron", "finqa", "train", ctx.streaming)
+    prog = _Progress(ctx.source, limit)
     rows: list[dict[str, Any]] = []
     for i, r in enumerate(ds):
         if limit and len(rows) >= limit:
@@ -1055,6 +1114,7 @@ def build_finqa(ctx: BuildContext, limit: int) -> list[dict[str, Any]]:
                 )
             if it:
                 rows.append(it)
+                prog.tick(len(rows), ctx.store, "rows")
     return _balance_yesno_rows(rows, limit, ctx.seed)
 
 
