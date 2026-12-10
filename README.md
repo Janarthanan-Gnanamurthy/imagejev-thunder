@@ -10,6 +10,7 @@ The plan is in [PLAN.md](PLAN.md). Update the status table in this file on every
 |---|---|---|
 | 2026-12-10 | Project opened. Baseline is the seed-0 Visual Jev adapter. | [visual-jev-4b-raw](https://huggingface.co/Janarthanan-Gnanamurthy/visual-jev-4b-raw) |
 | 2026-12-10 | ImageJevBench submission sent for that adapter. Results are expected in a few weeks. | Submitted at benchmarkheaven.com. Score not back yet. |
+| 2026-12-10 | Slice 1 builder added. It writes ScienceQA and numeric ChartQA onto Google Drive from Colab. | `build_drive_slice.ipynb` |
 
 ## Baseline
 
@@ -23,6 +24,12 @@ Seed 0, answer-supervised LoRA on `Qwen/Qwen3-VL-4B-Instruct`, 3,000 steps, one 
 | TallyQA short | 0.353 | 0.349 | 0.345 |
 
 ImageJevBench v0.3 places H2O-Lightning-4B v1.4.1 at capability 66.2. That number is accuracy plus calibration on documents, screenshots, charts, and counting. `visual-jev-4b-raw` was submitted on 10 Dec 2026. The score is not back yet. The board said it will take a few weeks.
+
+## Training data
+
+Colab writes the training set to `MyDrive/imagejev-thunder`. This laptop does not have Google Drive installed, so the builder runs there.
+
+Open `build_drive_slice.ipynb` in Colab and run it. The output is `work/slice1_train.jsonl` plus `images/`. Slice 1 is ScienceQA image choices (yes/no items are marked noul) and ChartQA numeric answers turned into score questions. GQA and SNLI-VE replay is not in this slice yet.
 
 ## How to track
 
