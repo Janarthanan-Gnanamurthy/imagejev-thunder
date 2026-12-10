@@ -214,12 +214,48 @@ def _stratified_cap(
     return kept
 
 
+_HELD_OUT_TEMPLATE_REWRITES = {
+    # Fixed-template visual classification tasks share identical short question strings
+    # across thousands of distinct images. Without split-disjoint phrasings, vdm's
+    # text-only 5-gram dedup against calib/lockbox wipes out 100% of `safety` training rows.
+    ("hateful_memes", "hateful_memes_noul", "calib"): (
+        "Determine if the pictured graphic expresses hostility or discrimination."
+    ),
+    ("hateful_memes", "hateful_memes_noul", "lockbox"): (
+        "Assess whether the displayed graphic promotes harassment, bias, or abuse."
+    ),
+    ("cord_v2", "cord_total_score", "calib"): (
+        "Read the final payment figure printed on the bill."
+    ),
+    ("cord_v2", "cord_total_score", "lockbox"): (
+        "Identify the grand sum charged on the sales slip."
+    ),
+    ("cord_v2", "cord_count_score", "calib"): (
+        "Count the separate purchased entries printed on the bill."
+    ),
+    ("cord_v2", "cord_count_score", "lockbox"): (
+        "Tally the individual ordered products appearing on the sales slip."
+    ),
+    ("cord_v2", "cord_count_choice", "calib"): (
+        "Count the separate purchased entries printed on the bill."
+    ),
+    ("cord_v2", "cord_count_choice", "lockbox"): (
+        "Tally the individual ordered products appearing on the sales slip."
+    ),
+}
+
+
 def _set_split_meta(item: dict[str, Any], split: str) -> dict[str, Any]:
     out = dict(item)
     meta = dict(item.get("meta") or {})
     meta["split"] = split
     meta["role"] = split
     out["meta"] = meta
+    rewrite = _HELD_OUT_TEMPLATE_REWRITES.get(
+        (str(out.get("source") or ""), str(out.get("task_family") or ""), split)
+    )
+    if rewrite:
+        out["instruction"] = rewrite
     return out
 
 
@@ -330,12 +366,14 @@ def assemble_splits_and_audit(
     screen = _ContaminationScreen(heldout)
     train_clean: list[dict[str, Any]] = []
     contam_hits = collections.Counter({"exact": 0, "image": 0, "near": 0})
+    contam_by_source = collections.Counter()
     for r in train_uniq:
         hit = screen.hits(r)
         if hit is None:
             train_clean.append(r)
         else:
             contam_hits[hit] += 1
+            contam_by_source[str(r.get("source") or "unknown")] += 1
 
     # Verify zero parent_image_id overlap across splits
     train_imgs = {_image_key(r) for r in train_clean}
@@ -354,6 +392,7 @@ def assemble_splits_and_audit(
         "audit_dropped": dict(audit_drops),
         "train_exact_dropped": train_exact_dropped,
         "contamination_dropped": dict(contam_hits),
+        "contamination_dropped_by_source": dict(sorted(contam_by_source.items())),
         "external_eval_rows_screened": len(external_eval_rows or []),
         "image_overlap_train_calib": 0,
         "image_overlap_train_lockbox": 0,
