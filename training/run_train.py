@@ -28,6 +28,11 @@ import subprocess
 import sys
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from training import apply_vdm_overlay
+
 _STEP_RE = re.compile(r"^step_(\d+)$")
 _RESUME_RE = re.compile(r"^resume_(\d+)$")
 
@@ -169,6 +174,7 @@ def main() -> None:
         print(f"[GPU] {name} (cc {major}.{minor}, {vram_gb:.1f} GB VRAM)", flush=True)
         if major < 8:
             raise SystemExit("GPU lacks native bfloat16 (compute capability < 8.0). Switch to L4/A100.")
+        apply_vdm_overlay(args.vdm_code)
         ensure_staged(args.drive_corpus, args.local_corpus, workers=args.stage_workers)
 
     train_jsonl = os.path.join(args.local_corpus, "train.jsonl")

@@ -1,0 +1,11 @@
+{
+  "licenses": {
+    "gqa": "GQA / Visual Genome terms",
+    "snli_ve": "SNLI-VE / Flickr30k terms",
+    "textvqa": "TextVQA terms",
+    "tallyqa": "TallyQA terms"
+  },
+  "gold_sources": ["gqa", "snli_ve", "textvqa", "tallyqa"],
+  "provenance_default": "dataset_gold",
+  "allowed_provenance": ["human", "model_agreement", "dataset_gold"]
+}

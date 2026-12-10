@@ -35,6 +35,12 @@ import numpy as np
 import torch
 from PIL import Image
 
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from training import apply_vdm_overlay
+
 
 def _read_jsonl(path: str) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
@@ -226,6 +232,7 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
 
+    apply_vdm_overlay(args.vdm_code)
     sys.path.insert(0, args.vdm_code)
     from peft import PeftModel
     from vdm.models.vdm_model import VDM
