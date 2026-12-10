@@ -1,4 +1,4 @@
-# Next model after visual-jev-4b-raw
+# imagejev-thunder
 
 Follow-on to [visual-jev-4b-raw](https://github.com/Janarthanan-Gnanamurthy/visual-jev-4b-raw). That adapter reproduces Visual Jev on GQA and SNLI-VE. [H2O-Lightning-4B](https://huggingface.co/h2oai/h2o-lightning-4b) and the [ImageJevBench](https://benchmarkheaven.com/image-jev-bench) leaders are the target.
 
