@@ -13,6 +13,7 @@ The plan is in [PLAN.md](PLAN.md). Update the status table in this file on every
 | 2026-12-10 | Slice 1 builder added. It writes ScienceQA and numeric ChartQA onto Google Drive from Colab. | `build_drive_slice.ipynb` |
 | 2026-12-10 | Rewrote corpus pipeline for ImageJevBench: 19 Parquet sources + derived legibility scores + tar-sharded Drive storage + image-isolated train/calib/lockbox splits + Colab SSD stager. | [CORPUS_PLAN.md](CORPUS_PLAN.md), `corpus/` |
 | 2026-12-10 | Built `corpus_v2` onto Google Drive (175,641 train / 3,000 calib / 4,000 lockbox across all 8 use cases & 3 qtypes, 0 overlap) and added Colab L4 training + calibration pipeline. | `train_thunder.ipynb`, `training/` |
+| 2026-12-11 | `thunder_v1` trained (Lightning, 6,000 steps, L4, 7h 38m). Lockbox n=4,000: accuracy 0.888 → 0.923, calibrated ECE 0.081 → 0.018, Brier 0.184 → 0.111. Argmax preserved. Paper-benchmark gates pending. | `runs/thunder_v1/eval_summary.json` on Drive |
 
 ## Baseline
 
