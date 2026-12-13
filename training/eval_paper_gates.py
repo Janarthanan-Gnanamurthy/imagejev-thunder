@@ -8,6 +8,9 @@ Benchmarks (100% held-out, never trained on):
 
 Resumes from `RUN_DIR/eval/paper_preds.jsonl` so Colab disconnects lose zero progress.
 Applies `RUN_DIR/calibrator.json` if present to report calibrated ECE alongside raw accuracy.
+When that calibrator is a residual head, trained rows also capture the readout
+residual it reads; cached rows without those features are scored again unless
+`--no-residual` is set (those rows then use the head's base temperature).
 
 Example usage on Colab L4:
 
@@ -266,6 +269,11 @@ def main() -> None:
         action="store_true",
         help="Also score untouched base Qwen3-VL-4B (takes ~2x longer; off by default since base numbers are known).",
     )
+    ap.add_argument(
+        "--no-residual",
+        action="store_true",
+        help="Do not capture residuals for a residual calibrator; reuse cached rows as they are.",
+    )
     args = ap.parse_args()
 
     apply_vdm_overlay(args.vdm_code)
@@ -274,7 +282,13 @@ def main() -> None:
 
     from peft import PeftModel
     from vdm.models.vdm_model import VDM
-    from vdm.training.quality.calibrate import expected_calibration_error, probabilities
+    from vdm.training.quality.calibrate import (
+        FEATURE_VERSION,
+        compress_residual,
+        expected_calibration_error,
+        head_needs_residual,
+        probabilities,
+    )
     from vdm.training.quality.prepare import DEFAULT_RULES
 
     rules = json.load(open(DEFAULT_RULES, encoding="utf-8"))
@@ -296,17 +310,45 @@ def main() -> None:
     model.backbone = PeftModel.from_pretrained(model.backbone, lora_dir).eval()
     model.backbone.to(device="cuda", dtype=torch.bfloat16)
 
+    feature_fn = None
+    if head_needs_residual(calibrator_head) and not args.no_residual:
+        spec = calibrator_head.get("feature_spec") or {}
+        if spec.get("feature_version") != FEATURE_VERSION:
+            print(
+                f"[CALIB] calibrator features are version {spec.get('feature_version')}, this code writes "
+                f"{FEATURE_VERSION}; skipping residual capture (rows use the base temperature)",
+                flush=True,
+            )
+        else:
+            layers = tuple(int(i) for i in spec["layers"])
+            model.capture_layers = layers
+
+            def feature_fn(out):
+                return compress_residual(out["residual"].float().cpu().numpy(), len(layers))
+
+            print(f"[CALIB] Residual calibrator: capturing readout residuals at layers {list(layers)}", flush=True)
+
     eval_dir = os.path.join(args.run_dir, "eval")
     os.makedirs(eval_dir, exist_ok=True)
     out_jsonl = os.path.join(eval_dir, "paper_preds.jsonl")
 
-    seen: set[tuple[str, str, str]] = set()
-    all_preds: list[dict[str, Any]] = []
+    # Append-only cache: a re-scored row follows the stale one, so the last row per key wins.
+    latest: dict[tuple[str, str, str], dict[str, Any]] = {}
+    stale: set[tuple[str, str, str]] = set()
     if os.path.isfile(out_jsonl):
         for r in _read_jsonl(out_jsonl):
-            if not r.get("error"):
-                seen.add((r["model"], r["benchmark"], r["item_id"]))
-                all_preds.append(r)
+            if r.get("error"):
+                continue
+            key = (r["model"], r["benchmark"], r["item_id"])
+            if feature_fn is not None and r["model"] == "trained" and r.get("feat_v") != FEATURE_VERSION:
+                stale.add(key)
+                continue
+            latest[key] = r
+    stale -= latest.keys()
+    seen: set[tuple[str, str, str]] = set(latest)
+    all_preds: list[dict[str, Any]] = list(latest.values())
+    if stale:
+        print(f"[EVAL] re-scoring {len(stale):,} cached trained rows that lack residual features", flush=True)
 
     tags = ("base", "trained") if args.with_base else ("trained",)
 
@@ -350,6 +392,7 @@ def main() -> None:
                     if need.get("trained"):
                         outputs["trained"] = _run_group(group)
                 for tag, out in outputs.items():
+                    feats = feature_fn(out) if (feature_fn is not None and tag == "trained") else None
                     for i, it in enumerate(rows):
                         key = (tag, bench_name, it["item_id"])
                         if key in seen:
@@ -369,6 +412,9 @@ def main() -> None:
                             "confidence": round(float(probs[pick]), 6),
                             "lm_option_logits": logits,
                         }
+                        if feats is not None:
+                            rec["features"] = [round(float(v), 5) for v in feats[i]]
+                            rec["feat_v"] = FEATURE_VERSION
                         fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
                         all_preds.append(rec)
                         seen.add(key)
@@ -402,11 +448,10 @@ def main() -> None:
         if calibrator_head is not None:
             cal_confs = []
             for r in rows:
-                p = probabilities(
-                    {"qtype": r["qtype"], "logits": r["lm_option_logits"], "label": r["label"], "modality": "image"},
-                    calibrator_head,
-                    rules,
-                )
+                rec = {"qtype": r["qtype"], "logits": r["lm_option_logits"], "label": r["label"], "modality": "image"}
+                if r.get("features") is not None:
+                    rec["features"] = r["features"]
+                p = probabilities(rec, calibrator_head, rules)
                 cal_confs.append(float(p[int(np.argmax(p))]))
             cal_ece = float(expected_calibration_error(np.asarray(cal_confs), corr, int(rules.get("ece_bins", 10))))
 

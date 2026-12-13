@@ -1,6 +1,7 @@
 # Modified from Visual Jev (Apache-2.0, Guanxu Yu and Yuhang Yao).
 # forward_train accepts an optional two-way mask and residual-stream capture
-# used by the lightning routine. The four execution paths are unchanged.
+# used by the lightning routine. The execution paths also return the readout
+# residual when `capture_layers` is set; their logits are unchanged.
 """The visual decision model and its four execution paths.
 
 Model
@@ -151,6 +152,9 @@ class VDM(nn.Module):
         # only the answer-SFT baseline needs the full vocabulary head output
         self.keep_full_lm_logits = False
         self._option_ids = self._build_option_ids()
+        # language-tower layer indices whose readout residual the execution
+        # paths return as out["residual"] (for the calibrator); None = off
+        self.capture_layers: tuple[int, ...] | None = None
 
     @property
     def option_token_ids(self) -> torch.Tensor:
@@ -295,42 +299,84 @@ class VDM(nn.Module):
         out["qtypes"] = list(qtypes)
         return out
 
+    # --------------------------- residual capture -------------------------- #
+    @contextlib.contextmanager
+    def _capture_last(self):
+        """Record the last-column residual after each `capture_layers` layer
+        for every language forward run inside the block.
+
+        Every execution path puts the readout in the last column, so the
+        captured rows line up with the readout rows. Only the forwards that
+        end at the readout go inside the block; a prefix prefill does not.
+        Yields None, and does nothing, when `capture_layers` is unset.
+        """
+        if not self.capture_layers:
+            yield None
+            return
+        layers = self._language_layers()
+        store: dict[int, list[torch.Tensor]] = {index: [] for index in self.capture_layers}
+        handles = []
+        for index in self.capture_layers:
+            if index < 0 or index >= len(layers):
+                raise ValueError(f"residual layer {index} is outside 0..{len(layers) - 1}")
+
+            def _hook(module, inputs, output, index=index):
+                hidden = output[0] if isinstance(output, tuple) else output
+                store[index].append(hidden[:, -1].detach().float())
+
+            handles.append(layers[index].register_forward_hook(_hook))
+        try:
+            yield store
+        finally:
+            for handle in handles:
+                handle.remove()
+
+    def _attach_residual(self, out: dict, store: dict | None) -> dict:
+        """Add out["residual"] = [N, len(capture_layers) * hidden], layers in order."""
+        if store:
+            out["residual"] = torch.cat(
+                [torch.cat(store[index], dim=0) for index in self.capture_layers], dim=-1
+            )
+        return out
+
     # =============================== paths ================================= #
     @torch.no_grad()
     def run_independent(self, g: PreparedGroup) -> dict[str, torch.Tensor]:
         """Full repeat: the image is re-encoded for every question."""
         hs = []
-        for i in range(g.n_questions):
-            full = torch.cat([g.prefix_ids, g.suffix_ids[i]])[None].to(self.device_str)
-            mm = (full == self.image_token_id).to(torch.int32)
-            out = self.vl_model(
-                input_ids=full,
-                pixel_values=g.pixel_values.to(self.device_str, self.dtype),
-                image_grid_thw=g.image_grid_thw.to(self.device_str),
-                mm_token_type_ids=mm,
-                position_ids=g.position_ids[i][:, None].to(self.device_str),
-                use_cache=False,
-            )
-            hs.append(out.last_hidden_state[0, -1])
-        return self._readout(torch.stack(hs), g.qtypes, g.n_options)
+        with self._capture_last() as store:
+            for i in range(g.n_questions):
+                full = torch.cat([g.prefix_ids, g.suffix_ids[i]])[None].to(self.device_str)
+                mm = (full == self.image_token_id).to(torch.int32)
+                out = self.vl_model(
+                    input_ids=full,
+                    pixel_values=g.pixel_values.to(self.device_str, self.dtype),
+                    image_grid_thw=g.image_grid_thw.to(self.device_str),
+                    mm_token_type_ids=mm,
+                    position_ids=g.position_ids[i][:, None].to(self.device_str),
+                    use_cache=False,
+                )
+                hs.append(out.last_hidden_state[0, -1])
+        return self._attach_residual(self._readout(torch.stack(hs), g.qtypes, g.n_options), store)
 
     @torch.no_grad()
     def run_vision_cache(self, g: PreparedGroup) -> dict[str, torch.Tensor]:
         """Vision encoder runs once; the language model still re-reads the prefix."""
         image_embeds, deepstack = self.encode_vision(g.pixel_values, g.image_grid_thw)
         hs = []
-        for i in range(g.n_questions):
-            full = torch.cat([g.prefix_ids, g.suffix_ids[i]]).to(self.device_str)
-            emb, vmask = self._embed(full, image_embeds)
-            out = self.vl_model.language_model(
-                inputs_embeds=emb[None],
-                position_ids=g.position_ids[i][:, None].to(self.device_str),
-                visual_pos_masks=vmask[None],
-                deepstack_visual_embeds=deepstack,
-                use_cache=False,
-            )
-            hs.append(out.last_hidden_state[0, -1])
-        return self._readout(torch.stack(hs), g.qtypes, g.n_options)
+        with self._capture_last() as store:
+            for i in range(g.n_questions):
+                full = torch.cat([g.prefix_ids, g.suffix_ids[i]]).to(self.device_str)
+                emb, vmask = self._embed(full, image_embeds)
+                out = self.vl_model.language_model(
+                    inputs_embeds=emb[None],
+                    position_ids=g.position_ids[i][:, None].to(self.device_str),
+                    visual_pos_masks=vmask[None],
+                    deepstack_visual_embeds=deepstack,
+                    use_cache=False,
+                )
+                hs.append(out.last_hidden_state[0, -1])
+        return self._attach_residual(self._readout(torch.stack(hs), g.qtypes, g.n_options), store)
 
     def _pad_full(self, g: PreparedGroup):
         """Left-pad the N full sequences so the readout is the last column."""
@@ -363,16 +409,17 @@ class VDM(nn.Module):
         px = g.pixel_values.to(self.device_str, self.dtype)
         px = px.repeat(n, 1) if px.dim() == 2 else px.repeat(n, *([1] * (px.dim() - 1)))
         grid = g.image_grid_thw.to(self.device_str).repeat(n, 1)
-        out = self.vl_model(
-            input_ids=ids.to(self.device_str),
-            pixel_values=px,
-            image_grid_thw=grid,
-            mm_token_type_ids=(ids == self.image_token_id).to(torch.int32).to(self.device_str),
-            position_ids=pos.to(self.device_str),
-            attention_mask=attn.to(self.device_str),
-            use_cache=False,
-        )
-        return self._readout(out.last_hidden_state[:, -1], g.qtypes, g.n_options)
+        with self._capture_last() as store:
+            out = self.vl_model(
+                input_ids=ids.to(self.device_str),
+                pixel_values=px,
+                image_grid_thw=grid,
+                mm_token_type_ids=(ids == self.image_token_id).to(torch.int32).to(self.device_str),
+                position_ids=pos.to(self.device_str),
+                attention_mask=attn.to(self.device_str),
+                use_cache=False,
+            )
+        return self._attach_residual(self._readout(out.last_hidden_state[:, -1], g.qtypes, g.n_options), store)
 
     @torch.no_grad()
     def run_vision_cache_batch(self, g: PreparedGroup) -> dict[str, torch.Tensor]:
@@ -387,15 +434,16 @@ class VDM(nn.Module):
         emb = emb.clone()
         emb[vmask] = image_embeds[:n_img].repeat(g.n_questions, 1).to(emb.dtype)
         ds = [d[:n_img].repeat(g.n_questions, 1) for d in deepstack] if deepstack else None
-        out = self.vl_model.language_model(
-            inputs_embeds=emb,
-            position_ids=pos.to(self.device_str),
-            attention_mask=attn.to(self.device_str),
-            visual_pos_masks=vmask,
-            deepstack_visual_embeds=ds,
-            use_cache=False,
-        )
-        return self._readout(out.last_hidden_state[:, -1], g.qtypes, g.n_options)
+        with self._capture_last() as store:
+            out = self.vl_model.language_model(
+                inputs_embeds=emb,
+                position_ids=pos.to(self.device_str),
+                attention_mask=attn.to(self.device_str),
+                visual_pos_masks=vmask,
+                deepstack_visual_embeds=ds,
+                use_cache=False,
+            )
+        return self._attach_residual(self._readout(out.last_hidden_state[:, -1], g.qtypes, g.n_options), store)
 
     @torch.no_grad()
     def _prefill_prefix(self, g: PreparedGroup):
@@ -435,19 +483,20 @@ class VDM(nn.Module):
         """Prefill once, fork the KV per question, run suffixes one at a time."""
         base = self._prefill_prefix(g)
         hs = []
-        for i in range(g.n_questions):
-            cache = self._fork(base, 1)
-            ids = g.suffix_ids[i].to(self.device_str)
-            emb, _ = self._embed(ids, None)
-            pos = g.position_ids[i][:, g.prefix_len :][:, None].to(self.device_str)
-            out = self.vl_model.language_model(
-                inputs_embeds=emb[None],
-                position_ids=pos,
-                past_key_values=cache,
-                use_cache=True,
-            )
-            hs.append(out.last_hidden_state[0, -1])
-        return self._readout(torch.stack(hs), g.qtypes, g.n_options)
+        with self._capture_last() as store:
+            for i in range(g.n_questions):
+                cache = self._fork(base, 1)
+                ids = g.suffix_ids[i].to(self.device_str)
+                emb, _ = self._embed(ids, None)
+                pos = g.position_ids[i][:, g.prefix_len :][:, None].to(self.device_str)
+                out = self.vl_model.language_model(
+                    inputs_embeds=emb[None],
+                    position_ids=pos,
+                    past_key_values=cache,
+                    use_cache=True,
+                )
+                hs.append(out.last_hidden_state[0, -1])
+        return self._attach_residual(self._readout(torch.stack(hs), g.qtypes, g.n_options), store)
 
     @torch.no_grad()
     def run_prefix_share_batch(self, g: PreparedGroup) -> dict[str, torch.Tensor]:
@@ -474,14 +523,15 @@ class VDM(nn.Module):
 
         cache = self._fork(base, n)
         emb, _ = self._embed(ids.to(self.device_str), None)
-        out = self.vl_model.language_model(
-            inputs_embeds=emb,
-            position_ids=pos.to(self.device_str),
-            attention_mask=attn.to(self.device_str),
-            past_key_values=cache,
-            use_cache=True,
-        )
-        return self._readout(out.last_hidden_state[:, -1], g.qtypes, g.n_options)
+        with self._capture_last() as store:
+            out = self.vl_model.language_model(
+                inputs_embeds=emb,
+                position_ids=pos.to(self.device_str),
+                attention_mask=attn.to(self.device_str),
+                past_key_values=cache,
+                use_cache=True,
+            )
+        return self._attach_residual(self._readout(out.last_hidden_state[:, -1], g.qtypes, g.n_options), store)
 
     # ---------------------------- training path ---------------------------- #
     def _language_layers(self):

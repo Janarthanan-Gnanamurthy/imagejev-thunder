@@ -5,8 +5,12 @@ What this script does:
    so multi-question prefix sharing never mixes distinct contexts!).
 2. Evaluates both the untouched base `Qwen3-VL-4B-Instruct` AND the trained LoRA
    (resumable JSONL predictions written to Drive so Colab disconnects lose nothing).
-3. Fits per-(qtype, K) temperature scaling on `calib.jsonl` using
-   `vdm.training.quality.calibrate.fit_calibrator` (never touching `lockbox`).
+3. Fits the calibrator on `calib.jsonl` using
+   `vdm.training.quality.calibrate.fit_calibrator` (never touching `lockbox`):
+   per-(qtype, K) temperatures with pooled fallbacks, plus a residual head that
+   reads the readout residual at layers 10/16/21/26 (captured during scoring,
+   compressed to 132 numbers per row). The head ships only if it beats plain
+   temperatures on held-out calib NLL. `--no-residual` skips the capture.
 4. Verifies ship gates on `lockbox.jsonl`:
    - 100% argmax preservation after calibration
    - Calibrated ECE <= 0.05
@@ -66,17 +70,36 @@ def _score_split(
     *,
     score_base: bool,
     max_items: int = 0,
+    feature_fn=None,
+    feature_version: int | None = None,
 ) -> list[dict[str, Any]]:
+    """Score ``items`` and append prediction rows to ``out_jsonl`` (resumable).
+
+    With ``feature_fn`` set, trained rows also carry calibrator ``features``
+    (``feature_fn(out)`` -> ``[N, d]``) tagged ``feat_v``; cached trained rows
+    without matching features are scored again.
+    """
     if max_items > 0:
         items = items[:max_items]
 
-    seen: set[tuple[str, str]] = set()
-    existing: list[dict[str, Any]] = []
+    # The file is append-only and a re-scored row is appended after the stale
+    # one, so the last row per key wins.
+    latest: dict[tuple[str, str], dict[str, Any]] = {}
+    stale: set[tuple[str, str]] = set()
     if os.path.isfile(out_jsonl):
         for r in _read_jsonl(out_jsonl):
-            if not r.get("error"):
-                seen.add((r["model"], r["item_id"]))
-                existing.append(r)
+            if r.get("error"):
+                continue
+            key = (r["model"], r["item_id"])
+            if feature_fn is not None and r["model"] == "trained" and r.get("feat_v") != feature_version:
+                stale.add(key)
+                continue
+            latest[key] = r
+    stale -= latest.keys()
+    seen: set[tuple[str, str]] = set(latest)
+    existing: list[dict[str, Any]] = list(latest.values())
+    if stale:
+        print(f"[EVAL:{split_name}] re-scoring {len(stale):,} cached trained rows that lack residual features", flush=True)
 
     # Group by (image_path, shared_context) so prefix sharing never merges different contexts
     groups: dict[tuple[str, str], list[dict[str, Any]]] = collections.defaultdict(list)
@@ -122,6 +145,7 @@ def _score_split(
                     outputs["trained"] = _run_group(group)
 
             for tag, out in outputs.items():
+                feats = feature_fn(out) if (feature_fn is not None and tag == "trained") else None
                 for i, it in enumerate(rows):
                     rec_key = (tag, it["item_id"])
                     if rec_key in seen:
@@ -147,6 +171,9 @@ def _score_split(
                         "confidence": round(float(probs[pick]), 6),
                         "lm_option_logits": logits,
                     }
+                    if feats is not None:
+                        rec["features"] = [round(float(v), 5) for v in feats[i]]
+                        rec["feat_v"] = feature_version
                     fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
                     existing.append(rec)
                     seen.add(rec_key)
@@ -181,6 +208,8 @@ def _summarize_metrics(
                 "label": r["label"],
                 "modality": r.get("modality", "image"),
             }
+            if r.get("features") is not None:
+                rec["features"] = r["features"]
             if calibrator_head is not None:
                 p = probabilities_fn(rec, calibrator_head, rules)
             else:
@@ -230,6 +259,11 @@ def main() -> None:
     ap.add_argument("--max-calib", type=int, default=0, help="Optional cap on calib items (0 = all).")
     ap.add_argument("--max-lockbox", type=int, default=0, help="Optional cap on lockbox items (0 = all).")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument(
+        "--no-residual",
+        action="store_true",
+        help="Do not capture readout residuals; the calibrator then uses logit statistics and temperatures only.",
+    )
     args = ap.parse_args()
 
     apply_vdm_overlay(args.vdm_code)
@@ -237,6 +271,9 @@ def main() -> None:
     from peft import PeftModel
     from vdm.models.vdm_model import VDM
     from vdm.training.quality.calibrate import (
+        FEATURE_VERSION,
+        RESIDUAL_LAYERS,
+        compress_residual,
         expected_calibration_error,
         fit_calibrator,
         preserves_argmax,
@@ -265,6 +302,16 @@ def main() -> None:
     model.backbone = PeftModel.from_pretrained(model.backbone, lora_dir).eval()
     model.backbone.to(device="cuda", dtype=torch.bfloat16)
 
+    feature_fn = None
+    if not args.no_residual:
+        layers = tuple(int(i) for i in (rules.get("residual_layers") or RESIDUAL_LAYERS))
+        model.capture_layers = layers
+
+        def feature_fn(out):
+            return compress_residual(out["residual"].float().cpu().numpy(), len(layers))
+
+        print(f"[CALIB] Capturing readout residuals at layers {list(layers)}", flush=True)
+
     eval_dir = os.path.join(args.run_dir, "eval")
     os.makedirs(eval_dir, exist_ok=True)
     calib_preds_path = os.path.join(eval_dir, "calib_preds.jsonl")
@@ -272,11 +319,12 @@ def main() -> None:
 
     # 1. Score calibration split (trained LoRA only — base doesn't need calibration)
     calib_rows = _score_split(
-        model, "calib", calib_items, calib_preds_path, score_base=False, max_items=args.max_calib
+        model, "calib", calib_items, calib_preds_path, score_base=False, max_items=args.max_calib,
+        feature_fn=feature_fn, feature_version=FEATURE_VERSION,
     )
     trained_calib = [r for r in calib_rows if r["model"] == "trained"]
 
-    # 2. Fit per-(qtype, K) temperature calibrator on calib split ONLY
+    # 2. Fit the calibrator (temperatures + residual head) on calib split ONLY
     calib_records = records_from_predictions(trained_calib)
     fitted = fit_calibrator(calib_records, rules, seed=args.seed)
     head = fitted["head"]
@@ -285,8 +333,18 @@ def main() -> None:
         json.dump(head, fh, indent=2)
         fh.write("\n")
     print(f"[CALIB] Saved calibrator -> {calib_out}", flush=True)
-    print(f"[CALIB] Internal held-out calib check: {fitted['measured']}", flush=True)
+    for name, cand in fitted.get("candidates", {}).items():
+        print(
+            f"[CALIB] held-out {name:<11}: ece={cand['ece']:.4f} nll={cand['nll']:.4f} "
+            f"argmax_preserved={cand['argmax_preserved']}",
+            flush=True,
+        )
+    print(f"[CALIB] Selected: {head.get('kind')} | internal held-out calib check: {fitted['measured']}", flush=True)
     print(f"[CALIB] Per-type temperatures: {head.get('per_type')}", flush=True)
+    print(
+        f"[CALIB] Fallback temperatures: per_qtype={head.get('per_qtype')} global={head.get('global_temperature')}",
+        flush=True,
+    )
 
     # 3. Score held-out lockbox (both base and trained unless --skip-base)
     lockbox_rows = _score_split(
@@ -296,6 +354,8 @@ def main() -> None:
         lockbox_preds_path,
         score_base=not args.skip_base,
         max_items=args.max_lockbox,
+        feature_fn=feature_fn,
+        feature_version=FEATURE_VERSION,
     )
     base_lb = [r for r in lockbox_rows if r["model"] == "base"]
     trained_lb = [r for r in lockbox_rows if r["model"] == "trained"]
@@ -308,7 +368,10 @@ def main() -> None:
         "max_pixels": args.max_pixels,
         "calibrator_file": calib_out,
         "calib_internal": fitted["measured"],
+        "calibrator_kind": head.get("kind"),
+        "calib_candidates": fitted.get("candidates"),
         "per_type_temperatures": head.get("per_type"),
+        "fallback_temperatures": {"per_qtype": head.get("per_qtype"), "global": head.get("global_temperature")},
         "lockbox_argmax_preserved": argmax_ok,
         "lockbox_base": _summarize_metrics(
             base_lb, calibrator_head=None, rules=rules, probabilities_fn=probabilities, ece_fn=expected_calibration_error

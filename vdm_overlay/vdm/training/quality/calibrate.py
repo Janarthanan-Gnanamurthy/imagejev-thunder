@@ -5,13 +5,23 @@
 Two maps, both fit on held-out rows and never on the lockbox or on public
 benchmark items:
 
-* a temperature per question type and option count
+* a temperature per question type and option count, with a pooled
+  temperature per question type and one global temperature as fallbacks for
+  shapes the calibration split never showed (for example ``claim|k=3`` or an
+  8-option choice)
 * a residual-stream head that multiplies that temperature by a positive
-  factor predicted from the answer features (the four-layer residual at the
-  readout, pooled by the caller into ``features``)
+  factor predicted from the answer features
+
+The head reads three option-logit statistics (log margin, normalised entropy,
+log K) and, when the caller captured them, the four-layer readout residual
+compressed by ``compress_residual`` into ``features``. A calibration split has
+a few thousand rows, too few to fit one weight per hidden unit, so each layer
+is reduced to its log RMS plus a fixed hashed sketch.
 
 The head is the small form of the published residual calibrator: one positive
-exponent per question, so the chosen option does not change. A yes/no floor,
+exponent per question, so the chosen option does not change. ``fit_calibrator``
+keeps it only when it beats the plain temperature map on held-out calibration
+NLL; otherwise the temperature map ships. A yes/no floor,
 when enabled, lifts the winning side up to the floor and never crosses 0.5.
 The shipped H2O default leaves that floor off; 0.801 is the documented
 Decision Index value and is not applied unless a rule sets it.
@@ -23,12 +33,23 @@ would switch calibration off.
 """
 from __future__ import annotations
 
+import functools
+import hashlib
 import math
 
 import numpy as np
 
 RESIDUAL_LAYERS = (10, 16, 21, 26)
 _T_GRID = np.logspace(math.log10(0.05), math.log10(8.0), 48)
+
+# Residual feature format. Bump FEATURE_VERSION whenever compress_residual
+# changes, so cached prediction rows with old features are scored again.
+FEATURE_VERSION = 1
+SKETCH_DIM = 32
+SKETCH_SEED = 0
+_LOG_M_CLIP = 2.0
+_RIDGE_GRID = (1e-3, 1e-2, 1e-1, 1.0)
+_MIN_HEAD_ROWS = 32
 
 
 def softmax(logits: np.ndarray, temperature: float) -> np.ndarray:
@@ -77,106 +98,299 @@ def fit_per_type_temperatures(records: list[dict]) -> dict[str, float]:
     return {key: fit_temperature(rows) for key, rows in groups.items()}
 
 
-def _temperature_of(rec: dict, per_type: dict[str, float], rules: dict) -> float:
+def fit_fallback_temperatures(records: list[dict]) -> dict:
+    """Pooled temperatures for (qtype, K) shapes the per-type map lacks.
+
+    Without these an unseen shape falls back to 1.0, which on an overconfident
+    model means no calibration at all for that shape.
+    """
+    by_qtype: dict[str, list[tuple[np.ndarray, int]]] = {}
+    pooled: list[tuple[np.ndarray, int]] = []
+    for rec in records:
+        row = (np.asarray(rec["logits"], dtype=np.float64), int(rec["label"]))
+        by_qtype.setdefault(rec.get("qtype") or "choice", []).append(row)
+        pooled.append(row)
+    return {
+        "per_qtype": {q: fit_temperature(rows) for q, rows in by_qtype.items()},
+        "global_temperature": fit_temperature(pooled) if pooled else 1.0,
+    }
+
+
+def _temperature_of(
+    rec: dict, per_type: dict[str, float], rules: dict, fallback: dict | None = None
+) -> float:
     logits = np.asarray(rec["logits"], dtype=np.float64)
     if rules.get("apply_image_temperature") and (rec.get("modality") == "image"):
         return float(rules.get("image_temperature_documented", 1.0))
-    key = type_key(rec.get("qtype") or "choice", logits.shape[0])
-    return float(per_type.get(key, 1.0))
+    qtype = rec.get("qtype") or "choice"
+    key = type_key(qtype, logits.shape[0])
+    if key in per_type:
+        return float(per_type[key])
+    fallback = fallback or {}
+    per_qtype = fallback.get("per_qtype") or {}
+    if qtype in per_qtype:
+        return float(per_qtype[qtype])
+    pooled = fallback.get("global_temperature")
+    return float(pooled) if pooled is not None else 1.0
+
+
+# --------------------------------------------------------------------------- #
+# residual features
+# --------------------------------------------------------------------------- #
+@functools.lru_cache(maxsize=8)
+def _sketch_matrix(hidden: int, dim: int, seed: int) -> np.ndarray:
+    """A fixed signed bucket map from ``hidden`` units to ``dim`` buckets.
+
+    Bucket and sign come from a splitmix64 hash of the unit index, so the map
+    is identical on every machine and NumPy version and never has to be stored
+    next to the calibrator.
+    """
+    with np.errstate(over="ignore"):
+        x = np.arange(hidden, dtype=np.uint64) + np.uint64(seed + 1) * np.uint64(0x9E3779B97F4A7C15)
+        x = (x ^ (x >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+        x = (x ^ (x >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+        x = x ^ (x >> np.uint64(31))
+    bucket = (x % np.uint64(dim)).astype(np.int64)
+    sign = np.where((x >> np.uint64(63)) & np.uint64(1), -1.0, 1.0)
+    mat = np.zeros((hidden, dim), dtype=np.float64)
+    mat[np.arange(hidden), bucket] = sign / math.sqrt(hidden / dim)
+    mat.setflags(write=False)
+    return mat
+
+
+def compress_residual(
+    residual,
+    n_layers: int,
+    dim: int = SKETCH_DIM,
+    seed: int = SKETCH_SEED,
+) -> np.ndarray:
+    """Turn captured readout residuals into calibrator features.
+
+    ``residual`` is ``[N, n_layers * hidden]``, the layers concatenated in the
+    order ``VDM.capture_layers`` lists them. Each layer becomes its log RMS
+    followed by a ``dim``-wide sketch of the RMS-normalised vector, giving
+    ``[N, n_layers * (dim + 1)]``.
+    """
+    x = np.asarray(residual, dtype=np.float64)
+    if x.ndim == 1:
+        x = x[None]
+    if x.ndim != 2 or x.shape[1] % int(n_layers):
+        raise ValueError(f"residual of shape {x.shape} does not split into {n_layers} layers")
+    hidden = x.shape[1] // int(n_layers)
+    sketch = _sketch_matrix(hidden, int(dim), int(seed))
+    parts = []
+    for layer in range(int(n_layers)):
+        h = x[:, layer * hidden:(layer + 1) * hidden]
+        rms = np.sqrt(np.mean(h * h, axis=1)) + 1e-12
+        parts.append(np.log(rms)[:, None])
+        parts.append((h / rms[:, None]) @ sketch)
+    return np.concatenate(parts, axis=1)
+
+
+def _logit_stats(logits) -> list[float]:
+    """Log top-two margin, entropy over log K, and log K of the raw option logits."""
+    z = np.asarray(logits, dtype=np.float64)
+    k = int(z.shape[0])
+    if k < 2:
+        return [0.0, 0.0, 0.0]
+    top = np.sort(z)[-2:]
+    p = softmax(z, 1.0)
+    entropy = float(-np.sum(p * np.log(np.clip(p, 1e-12, 1.0)))) / math.log(k)
+    return [math.log1p(float(top[1] - top[0])), entropy, math.log(k)]
+
+
+def _feature_spec(head: dict) -> dict:
+    spec = head.get("feature_spec")
+    if spec is None:
+        # heads written before feature_spec read the raw features only
+        return {"logit_stats": False, "residual_width": len(head.get("weight") or [])}
+    return spec
+
+
+def _head_vector(rec: dict, spec: dict) -> np.ndarray | None:
+    parts: list[float] = []
+    if spec.get("logit_stats"):
+        parts.extend(_logit_stats(rec["logits"]))
+    width = int(spec.get("residual_width") or 0)
+    if width:
+        feats = rec.get("features")
+        if feats is None or len(feats) != width:
+            return None
+        parts.extend(float(v) for v in feats)
+    return np.asarray(parts, dtype=np.float64) if parts else None
+
+
+# --------------------------------------------------------------------------- #
+# residual head
+# --------------------------------------------------------------------------- #
+def _pad_logits(records: list[dict]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    k_max = max(len(rec["logits"]) for rec in records)
+    z = np.zeros((len(records), k_max), dtype=np.float64)
+    mask = np.zeros((len(records), k_max), dtype=bool)
+    for i, rec in enumerate(records):
+        k = len(rec["logits"])
+        z[i, :k] = np.asarray(rec["logits"], dtype=np.float64)
+        mask[i, :k] = True
+    labels = np.asarray([int(rec["label"]) for rec in records], dtype=np.int64)
+    return z, mask, labels
+
+
+def _nll_and_grad(z: np.ndarray, mask: np.ndarray, labels: np.ndarray, log_t: np.ndarray):
+    """Per-row NLL at temperature exp(log_t) and its derivative in log_t."""
+    t = np.exp(log_t)
+    s = np.where(mask, z / t[:, None], -np.inf)
+    top = s.max(axis=1, keepdims=True)
+    e = np.exp(s - top)
+    total = e.sum(axis=1)
+    rows = np.arange(z.shape[0])
+    z_label = z[rows, labels]
+    loss = top[:, 0] + np.log(total) - z_label / t
+    p = e / total[:, None]
+    expected = (p * z).sum(axis=1)  # padded z is 0 and padded p is 0
+    # d/dT [lse(z/T) - z_y/T] = (z_y - E_p z) / T^2, and dT/dlogT = T
+    grad = (z_label - expected) / t
+    return loss, grad
+
+
+def _fit_weights(
+    xn: np.ndarray,
+    z: np.ndarray,
+    mask: np.ndarray,
+    labels: np.ndarray,
+    base_log_t: np.ndarray,
+    ridge: float,
+    steps: int,
+    lr: float,
+) -> tuple[np.ndarray, float, float]:
+    """Full-batch Adam on mean NLL + ridge, starting from the per-type map."""
+    n, d = xn.shape
+    weight = np.zeros(d)
+    bias = 0.0
+    m_w, v_w = np.zeros(d), np.zeros(d)
+    m_b = v_b = 0.0
+    beta1, beta2, eps = 0.9, 0.999, 1e-8
+    best_w, best_b, best = weight.copy(), bias, math.inf
+    for step in range(1, int(steps) + 1):
+        act = xn @ weight + bias
+        log_m = np.clip(act, -_LOG_M_CLIP, _LOG_M_CLIP)
+        loss, grad = _nll_and_grad(z, mask, labels, base_log_t + log_m)
+        objective = float(loss.mean()) + 0.5 * ridge * float(weight @ weight)
+        if objective < best:
+            best, best_w, best_b = objective, weight.copy(), float(bias)
+        g = grad * (np.abs(act) < _LOG_M_CLIP) / n
+        g_w = xn.T @ g + ridge * weight
+        g_b = float(g.sum())
+        m_w = beta1 * m_w + (1 - beta1) * g_w
+        v_w = beta2 * v_w + (1 - beta2) * g_w * g_w
+        m_b = beta1 * m_b + (1 - beta1) * g_b
+        v_b = beta2 * v_b + (1 - beta2) * g_b * g_b
+        corr1, corr2 = 1 - beta1 ** step, 1 - beta2 ** step
+        weight = weight - lr * (m_w / corr1) / (np.sqrt(v_w / corr2) + eps)
+        bias = bias - lr * (m_b / corr1) / (math.sqrt(v_b / corr2) + eps)
+    return best_w, best_b, best
+
+
+def _inner_split(n_rows: int, records: list[dict], seed: int) -> np.ndarray:
+    """Boolean mask of inner-train rows, image-grouped like ``split_records``."""
+    keep = np.zeros(n_rows, dtype=bool)
+    for i, rec in enumerate(records):
+        key = str(rec.get("parent_image_id") or rec.get("id") or i)
+        digest = hashlib.sha256(f"ridge:{seed}:{key}".encode()).hexdigest()
+        keep[i] = int(digest[:8], 16) % 2 == 0
+    return keep
 
 
 def fit_residual_head(
     records: list[dict],
     per_type: dict[str, float],
     rules: dict | None = None,
-    steps: int = 200,
+    steps: int = 400,
     lr: float = 0.05,
-    ridge: float = 1e-3,
+    ridge: float | None = None,
     seed: int = 0,
+    fallback: dict | None = None,
 ) -> dict:
     """Predict a positive multiplier on the per-type temperature.
 
-    ``T = T_type * exp(clip(w · x + b))``. At initialization w and b are zero,
-    so the head starts as the per-type map. Features are standardized on the
-    fit rows.
+    ``T = T_type * exp(clip(w · x + b, ±2))``. ``x`` is the logit statistics
+    plus the residual features when every record carries them. At
+    initialization w and b are zero, so the head starts as the per-type map.
+    Features are standardized on the fit rows. With ``ridge=None`` the ridge
+    strength is picked on an image-grouped inner split of these rows.
     """
     rules = rules or {}
-    if not records or "features" not in records[0]:
-        return {"kind": "temperature", "per_type": per_type, "bias": 0.0, "weight": []}
-    x = np.asarray([rec["features"] for rec in records], dtype=np.float64)
-    if x.ndim != 2 or x.shape[0] < 4:
-        return {"kind": "temperature", "per_type": per_type, "bias": 0.0, "weight": []}
+    temperature_head = {"kind": "temperature", "per_type": per_type, **(fallback or {}), "bias": 0.0, "weight": []}
+    if len(records) < _MIN_HEAD_ROWS:
+        return temperature_head
+    widths = {len(rec["features"]) if rec.get("features") is not None else 0 for rec in records}
+    residual_width = widths.pop() if len(widths) == 1 else 0
+    spec = {
+        "logit_stats": True,
+        "residual_width": int(residual_width),
+        "layers": list(rules.get("residual_layers") or RESIDUAL_LAYERS),
+        "sketch_dim": SKETCH_DIM,
+        "sketch_seed": SKETCH_SEED,
+        "feature_version": FEATURE_VERSION,
+    }
+    x = np.stack([_head_vector(rec, spec) for rec in records])
     mean = x.mean(axis=0)
     std = x.std(axis=0)
     std[std < 1e-6] = 1.0
     xn = (x - mean) / std
-    rng = np.random.default_rng(seed)
-    weight = rng.normal(0.0, 1e-3, size=xn.shape[1])
-    bias = 0.0
-    base = np.asarray(
-        [_temperature_of(rec, per_type, rules) for rec in records], dtype=np.float64
-    )
-    logits = [np.asarray(rec["logits"], dtype=np.float64) for rec in records]
-    labels = [int(rec["label"]) for rec in records]
+    base_log_t = np.log(np.asarray(
+        [_temperature_of(rec, per_type, rules, fallback) for rec in records], dtype=np.float64
+    ))
+    z, mask, labels = _pad_logits(records)
 
-    def loss_at(w: np.ndarray, b: float) -> float:
-        log_m = np.clip(xn @ w + b, -2.0, 2.0)
-        total = 0.0
-        for i in range(len(records)):
-            total += nll(logits[i], labels[i], base[i] * math.exp(float(log_m[i])))
-        total = total / len(records)
-        total += 0.5 * ridge * float(w @ w)
-        return total
+    if ridge is None:
+        ridge = 1e-2
+        inner = _inner_split(len(records), records, seed)
+        if inner.sum() >= _MIN_HEAD_ROWS // 2 and (~inner).sum() >= _MIN_HEAD_ROWS // 2:
+            best = math.inf
+            for candidate in _RIDGE_GRID:
+                w, b, _ = _fit_weights(xn[inner], z[inner], mask[inner], labels[inner],
+                                       base_log_t[inner], candidate, steps, lr)
+                log_m = np.clip(xn[~inner] @ w + b, -_LOG_M_CLIP, _LOG_M_CLIP)
+                val, _ = _nll_and_grad(z[~inner], mask[~inner], labels[~inner], base_log_t[~inner] + log_m)
+                if float(val.mean()) < best:
+                    best, ridge = float(val.mean()), candidate
 
-    best_w, best_b = weight.copy(), bias
-    best = loss_at(best_w, best_b)
-    for _ in range(steps):
-        log_m = np.clip(xn @ weight + bias, -2.0, 2.0)
-        grad_w = ridge * weight
-        grad_b = 0.0
-        for i in range(len(records)):
-            temperature = base[i] * math.exp(float(log_m[i]))
-            # dNLL/dT via a symmetric difference, then chain through log multiplier
-            eps = 1e-3 * max(1.0, temperature)
-            d_nll = (nll(logits[i], labels[i], temperature + eps) - nll(logits[i], labels[i], temperature - eps)) / (2 * eps)
-            d_logm = d_nll * temperature  # dT/d(log m) = T
-            if abs(float(log_m[i])) >= 2.0:
-                d_logm = 0.0
-            grad_w = grad_w + (d_logm / len(records)) * xn[i]
-            grad_b += d_logm / len(records)
-        weight = weight - lr * grad_w
-        bias = bias - lr * grad_b
-        current = loss_at(weight, bias)
-        if current < best:
-            best = current
-            best_w, best_b = weight.copy(), float(bias)
+    weight, bias, fit_nll = _fit_weights(xn, z, mask, labels, base_log_t, float(ridge), steps, lr)
     return {
         "kind": "residual",
         "per_type": per_type,
-        "layers": list(RESIDUAL_LAYERS),
+        **(fallback or {}),
+        "layers": spec["layers"],
+        "feature_spec": spec,
         "mean": mean.tolist(),
         "std": std.tolist(),
-        "weight": best_w.tolist(),
-        "bias": float(best_b),
-        "fit_nll": best,
+        "weight": weight.tolist(),
+        "bias": float(bias),
+        "ridge": float(ridge),
+        "fit_nll": float(fit_nll),
     }
+
+
+def head_needs_residual(head: dict | None) -> bool:
+    """True when ``head`` reads captured residual features at inference."""
+    if not head or head.get("kind") != "residual" or not head.get("weight"):
+        return False
+    return int(_feature_spec(head).get("residual_width") or 0) > 0
 
 
 def temperature_for(rec: dict, head: dict, rules: dict | None = None) -> float:
     rules = rules or {}
     per_type = head.get("per_type") or {}
-    base = _temperature_of(rec, per_type, rules)
+    base = _temperature_of(rec, per_type, rules, head)
     if head.get("kind") != "residual" or not head.get("weight"):
         return base
-    if "features" not in rec:
+    x = _head_vector(rec, _feature_spec(head))
+    weight = np.asarray(head["weight"], dtype=np.float64)
+    if x is None or x.shape != weight.shape:
         return base
-    x = np.asarray(rec["features"], dtype=np.float64)
     mean = np.asarray(head["mean"], dtype=np.float64)
     std = np.asarray(head["std"], dtype=np.float64)
-    weight = np.asarray(head["weight"], dtype=np.float64)
-    if x.shape != weight.shape:
-        return base
-    log_m = float(np.clip(((x - mean) / std) @ weight + float(head["bias"]), -2.0, 2.0))
+    log_m = float(np.clip(((x - mean) / std) @ weight + float(head["bias"]), -_LOG_M_CLIP, _LOG_M_CLIP))
     return float(base * math.exp(log_m))
 
 
@@ -256,17 +470,20 @@ def score_calibration(records: list[dict], head: dict, rules: dict | None = None
     rules = rules or {}
     conf = []
     correct = []
+    nlls = []
     for rec in records:
         probs = probabilities(rec, head, rules)
         top = int(np.argmax(probs))
         conf.append(float(probs[top]))
         correct.append(1.0 if top == int(rec["label"]) else 0.0)
+        nlls.append(-math.log(max(float(probs[int(rec["label"])]), 1e-12)))
     return {
         "n": len(records),
         "accuracy": float(np.mean(correct)) if correct else 0.0,
         "ece": expected_calibration_error(
             np.asarray(conf), np.asarray(correct), int(rules.get("ece_bins", 10))
         ),
+        "nll": float(np.mean(nlls)) if nlls else 0.0,
         "argmax_preserved": preserves_argmax(records, head, rules),
     }
 
@@ -312,7 +529,14 @@ def records_from_predictions(rows: list[dict]) -> list[dict]:
 
 
 def fit_calibrator(records: list[dict], rules: dict | None = None, seed: int = 0) -> dict:
-    """Fit on one half of a calibration pool and score the other half."""
+    """Fit on one half of a calibration pool and score the other half.
+
+    Two candidates are fit on the same half: the temperature map (per type,
+    with pooled fallbacks) and the residual head on top of it. The head ships
+    only if its held-out NLL is lower. Picking the better of two on the held
+    half makes its reported numbers slightly optimistic; the lockbox, which
+    the calibrator never sees, is the unbiased check.
+    """
     rules = rules or {}
     fit_rows, held = split_records(records, seed=seed)
     if len(fit_rows) < 4 or len(held) < 4:
@@ -321,8 +545,17 @@ def fit_calibrator(records: list[dict], rules: dict | None = None, seed: int = 0
     else:
         held_out = True
     per_type = fit_per_type_temperatures(fit_rows)
-    head = fit_residual_head(fit_rows, per_type, rules, seed=seed)
+    fallback = fit_fallback_temperatures(fit_rows)
+    head = {"kind": "temperature", "per_type": per_type, **fallback, "bias": 0.0, "weight": []}
     measured = score_calibration(held, head, rules)
+    candidates = {"temperature": dict(measured)}
+    residual = fit_residual_head(fit_rows, per_type, rules, seed=seed, fallback=fallback)
+    if residual.get("kind") == "residual":
+        scored = score_calibration(held, residual, rules)
+        candidates["residual"] = dict(scored)
+        if scored["nll"] < measured["nll"]:
+            head, measured = residual, scored
     measured["held_out"] = held_out
     measured["fit_n"] = len(fit_rows)
-    return {"head": head, "measured": measured}
+    measured["kind"] = head["kind"]
+    return {"head": head, "measured": measured, "candidates": candidates}

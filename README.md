@@ -14,6 +14,8 @@ The plan is in [PLAN.md](PLAN.md). Update the status table in this file on every
 | 2026-12-10 | Rewrote corpus pipeline for ImageJevBench: 19 Parquet sources + derived legibility scores + tar-sharded Drive storage + image-isolated train/calib/lockbox splits + Colab SSD stager. | [CORPUS_PLAN.md](CORPUS_PLAN.md), `corpus/` |
 | 2026-12-10 | Built `corpus_v2` onto Google Drive (175,641 train / 3,000 calib / 4,000 lockbox across all 8 use cases & 3 qtypes, 0 overlap) and added Colab L4 training + calibration pipeline. | `train_thunder.ipynb`, `training/` |
 | 2026-12-11 | `thunder_v1` trained (Lightning, 6,000 steps, L4, 7h 38m). Lockbox n=4,000: accuracy 0.888 → 0.923, calibrated ECE 0.081 → 0.018, Brier 0.184 → 0.111. Argmax preserved. Paper-benchmark gates pending. | `runs/thunder_v1/eval_summary.json` on Drive |
+| 2026-12-12 | `thunder_v2_a100` trained (A100, 21,956 steps = 1 epoch, LoRA r=32, **no GQA/SNLI-VE replay**). Lockbox 0.9215 (calibrated ECE 0.017), no better than v1. Paper gates fail and are worse than v1: GQA 0.871, SNLI-VE 0.642, TextVQA 0.966, TallyQA 0.402. Not shippable. SNLI-VE ECE stayed 0.285 because the calibrator had no `claim\|k=3` temperature. | `runs/thunder_v2_a100/eval_summary.json`, `paper_gates.json` on Drive |
+| 2026-12-13 | Residual calibrator wired. Eval captures the readout residual at layers 10/16/21/26, compressed to 132 features per row, and fits a per-question temperature multiplier that ships only if it beats plain temperatures on held-out calib NLL. Unseen (qtype, K) shapes now fall back to pooled temperatures instead of 1.0. Not yet run on GPU. | `vdm_overlay/vdm/training/quality/calibrate.py`, `training/eval_and_calibrate.py` |
 
 ## Baseline
 
