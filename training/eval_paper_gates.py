@@ -370,7 +370,7 @@ def main() -> None:
     tags = ("base", "trained") if args.with_base else ("trained",)
 
     def _run_group(group):
-        return model.run_prefix_share_batch(group) if group.n_questions > 1 else model.run_independent(group)
+        return model.run_group(group)
 
     for bench_name, path, keep_fn in sets:
         items = [r for r in _read_jsonl(path) if keep_fn(r)]

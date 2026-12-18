@@ -1,5 +1,8 @@
 """Colab L4 training launcher for imagejev-thunder (Qwen3-VL-4B-Instruct LoRA).
 
+`--model Qwen/Qwen3.5-4B` trains the hybrid tower instead. LoRA then also covers its
+Gated DeltaNet projections, and two-way attention steps become causal (train.py says so).
+
 Wraps `vdm.training.train --variant a2 --routine lightning` with:
 - Automatic staging from Google Drive tar shards -> local NVMe SSD (fast DataLoader)
 - Automatic inclusion of optional GQA / SNLI-VE replay JSONLs (so GQA >= 0.89 & SNLI-VE >= 0.78)

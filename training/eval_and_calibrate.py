@@ -115,7 +115,7 @@ def _score_split(
     )
 
     def _run_group(group):
-        return model.run_prefix_share_batch(group) if group.n_questions > 1 else model.run_independent(group)
+        return model.run_group(group)
 
     t0 = time.time()
     os.makedirs(os.path.dirname(out_jsonl) or ".", exist_ok=True)

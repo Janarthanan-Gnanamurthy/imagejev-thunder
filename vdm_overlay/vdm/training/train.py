@@ -26,7 +26,7 @@ from torch.utils.data import DataLoader
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from vdm import paths
 from vdm.data.schema import read_jsonl
-from vdm.models.vdm_model import VDM
+from vdm.models.vdm_model import LINEAR_ATTENTION_LORA_TARGETS, VDM
 from vdm.training import checkpoint
 from vdm.training.dataset import Collator, ItemDataset, PairedSampler, ShuffleBatchSampler
 from vdm.training.losses import total_loss
@@ -139,10 +139,14 @@ def build_model(args) -> VDM:
                                                is_trainable=True)
     elif args.lora_r > 0:
         from peft import LoraConfig, get_peft_model
+        targets = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+        if m.is_hybrid:
+            # three of every four Qwen3.5 layers are Gated DeltaNet, with none of the names above
+            targets += list(LINEAR_ATTENTION_LORA_TARGETS)
         lc = LoraConfig(
             r=args.lora_r, lora_alpha=args.lora_alpha, lora_dropout=args.lora_dropout,
             bias="none", task_type="CAUSAL_LM",
-            target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+            target_modules=targets,
             # language tower only; the vision tower is excluded on purpose
             exclude_modules=r".*visual.*",
         )
@@ -266,6 +270,11 @@ def main():
         print(f"variant={args.variant}  train items={len(items)}", flush=True)
 
     m = build_model(args)
+    if m.is_hybrid and args.attention_mode != "causal":
+        # Two-way steps cannot reach linear-attention layers; recorded in the saved config.
+        print(f"attention_mode {args.attention_mode} -> causal: {args.model} is a hybrid "
+              "(linear-attention) tower", flush=True)
+        args.attention_mode = "causal"
     m.processor.image_processor.max_pixels = args.max_pixels
     cfg.option_token_ids = m.option_token_ids
     if cfg.readout == "lm":

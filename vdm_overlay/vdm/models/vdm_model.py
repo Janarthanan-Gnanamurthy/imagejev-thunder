@@ -2,6 +2,8 @@
 # forward_train accepts an optional two-way mask and residual-stream capture
 # used by the lightning routine. The execution paths also return the readout
 # residual when `capture_layers` is set; their logits are unchanged.
+# The backbone is loaded by its config, so hybrid towers such as Qwen3.5 load
+# too; they run through `run_full_batch` (see "Hybrid towers" below).
 """The visual decision model and its four execution paths.
 
 Model
@@ -36,6 +38,16 @@ Qwen3-VL specifics that shape this implementation:
   position ids cannot be derived from a token count.  We compute them once for
   the full sequence with `get_rope_index` and slice, which keeps the shared and
   independent paths on identical positions.
+
+Hybrid towers (Qwen3.5: three of every four layers are Gated DeltaNet linear
+attention with a recurrent state, no DeepStack):
+* A forked KV prefix cannot hold a recurrent state, and the left-padded batch
+  paths feed pad columns through that state. Those paths refuse a hybrid
+  tower. `run_full_batch` runs each full sequence through the model's own
+  forward instead, right-padded, and reads at each row's last real token.
+  `run_group` picks the right path for either kind of tower.
+* Two-way attention cannot reach the linear-attention layers, which are causal
+  by construction, so `forward_train` accepts only causal mode on a hybrid tower.
 """
 from __future__ import annotations
 
@@ -45,7 +57,7 @@ from typing import Sequence
 
 import torch
 import torch.nn as nn
-from transformers import AutoConfig, AutoProcessor, Qwen3VLForConditionalGeneration
+from transformers import AutoConfig, AutoModelForImageTextToText, AutoProcessor
 from transformers.cache_utils import DynamicCache
 
 from .prompts import (
@@ -59,6 +71,15 @@ from .prompts import (
 
 K_MAX = 16
 CLAIM_CLASSES = 3
+# Gated DeltaNet projections of a hybrid tower that LoRA adapts, next to the
+# attention and MLP projections: the q/k/v input, the output gate, the output.
+LINEAR_ATTENTION_LORA_TARGETS = ("in_proj_qkv", "in_proj_z", "out_proj")
+
+
+def is_hybrid_config(config) -> bool:
+    """True when the language tower has layers other than full attention (e.g. Qwen3.5)."""
+    text = getattr(config, "text_config", None) or config
+    return any(t != "full_attention" for t in (getattr(text, "layer_types", None) or ()))
 
 
 # --------------------------------------------------------------------------- #
@@ -136,16 +157,19 @@ class VDM(nn.Module):
         self.processor = AutoProcessor.from_pretrained(model_path)
         self.tokenizer = self.processor.tokenizer
         self.config = AutoConfig.from_pretrained(model_path)
+        # Qwen3-VL loads as Qwen3VLForConditionalGeneration exactly as before;
+        # Qwen3.5 as Qwen3_5ForConditionalGeneration.
         if device_map is None:
-            self.backbone = Qwen3VLForConditionalGeneration.from_pretrained(
+            self.backbone = AutoModelForImageTextToText.from_pretrained(
                 model_path, dtype=dtype, attn_implementation=attn_implementation
             ).to(device)
         else:
-            self.backbone = Qwen3VLForConditionalGeneration.from_pretrained(
+            self.backbone = AutoModelForImageTextToText.from_pretrained(
                 model_path, dtype=dtype, attn_implementation=attn_implementation,
                 device_map=device_map, max_memory=max_memory,
             )
         self.backbone.eval()
+        self.is_hybrid = is_hybrid_config(self.config)
         hidden = self.config.text_config.hidden_size
         self.heads = DecisionHeads(hidden).to(device=device, dtype=torch.float32) if with_heads else None
         self.image_token_id = self.config.image_token_id
@@ -164,7 +188,7 @@ class VDM(nn.Module):
     # ------------------------- backbone unwrapping ------------------------- #
     @property
     def vl(self):
-        """The Qwen3VLForConditionalGeneration, whether or not PEFT wrapped it.
+        """The ...ForConditionalGeneration model, whether or not PEFT wrapped it.
 
         `get_peft_model` inserts PeftModel -> LoraModel in front of the model,
         so `self.backbone.model` stops meaning what it meant before LoRA was
@@ -176,7 +200,7 @@ class VDM(nn.Module):
 
     @property
     def vl_model(self):
-        """The Qwen3VLModel (vision tower + language tower, no LM head)."""
+        """The inner model (vision tower + language tower, no LM head)."""
         return self.vl.model
 
     @property
@@ -265,7 +289,11 @@ class VDM(nn.Module):
             return_dict=True,
         )
         image_embeds = torch.cat(out.pooler_output, dim=0)
-        return image_embeds, out.deepstack_features
+        # newer transformers return each DeepStack level per image, like pooler_output
+        deepstack = out.deepstack_features
+        if deepstack:
+            deepstack = [torch.cat(d, dim=0) if isinstance(d, (list, tuple)) else d for d in deepstack]
+        return image_embeds, deepstack
 
     def _embed(self, ids: torch.Tensor, image_embeds: torch.Tensor | None):
         """Token embeddings with visual embeddings scattered into image slots."""
@@ -339,7 +367,63 @@ class VDM(nn.Module):
             )
         return out
 
+    def _full_attention_only(self, path: str) -> None:
+        if self.is_hybrid:
+            raise NotImplementedError(
+                f"{path} forks a KV prefix or left-pads through the language tower, which a hybrid "
+                "(linear-attention) tower cannot do exactly; use run_group or run_full_batch"
+            )
+
     # =============================== paths ================================= #
+    def run_group(self, g: PreparedGroup) -> dict[str, torch.Tensor]:
+        """The fastest exact path for this tower: what the eval scripts call."""
+        if self.is_hybrid:
+            return self.run_full_batch(g)
+        return self.run_prefix_share_batch(g) if g.n_questions > 1 else self.run_independent(g)
+
+    @torch.no_grad()
+    def run_full_batch(self, g: PreparedGroup, chunk: int = 8) -> dict[str, torch.Tensor]:
+        """Each question as its own full sequence through the model's own forward,
+        `chunk` rows at a time, right-padded and read at each row's last real token.
+
+        The image is re-encoded on every row. Causal layers never see the pad
+        columns that follow the readout, so this is exact for any tower,
+        including linear-attention layers with a recurrent state.
+        """
+        pad_id = self.tokenizer.pad_token_id or self.tokenizer.eos_token_id
+        px = g.pixel_values.to(self.device_str, self.dtype)
+        grid = g.image_grid_thw.to(self.device_str)
+        parts = []
+        for start in range(0, g.n_questions, chunk):
+            rows = range(start, min(g.n_questions, start + chunk))
+            fulls = [torch.cat([g.prefix_ids, g.suffix_ids[i]]) for i in rows]
+            lens = torch.tensor([int(f.shape[0]) for f in fulls])
+            ids = torch.full((len(fulls), int(lens.max())), pad_id, dtype=torch.long)
+            attn = torch.zeros_like(ids)
+            for r, f in enumerate(fulls):
+                ids[r, : f.shape[0]] = f
+                attn[r, : f.shape[0]] = 1
+            n = len(fulls)
+            parts.append(self.forward_train(
+                pixel_values=px.repeat(n, *([1] * (px.dim() - 1))),
+                image_grid_thw=grid.repeat(n, 1),
+                input_ids=ids.to(self.device_str),
+                position_ids=None,
+                attention_mask=attn.to(self.device_str),
+                readout_index=lens - 1,
+                qtypes=[g.qtypes[i] for i in rows],
+                n_options=[g.n_options[i] for i in rows],
+                attention_mode="causal",
+                capture_layers=self.capture_layers,
+            ))
+        out: dict = {}
+        for key, value in parts[0].items():
+            if isinstance(value, torch.Tensor):
+                out[key] = torch.cat([p[key] for p in parts], dim=0)
+            else:
+                out[key] = [v for p in parts for v in p[key]]
+        return out
+
     @torch.no_grad()
     def run_independent(self, g: PreparedGroup) -> dict[str, torch.Tensor]:
         """Full repeat: the image is re-encoded for every question."""
@@ -362,6 +446,7 @@ class VDM(nn.Module):
     @torch.no_grad()
     def run_vision_cache(self, g: PreparedGroup) -> dict[str, torch.Tensor]:
         """Vision encoder runs once; the language model still re-reads the prefix."""
+        self._full_attention_only("run_vision_cache")
         image_embeds, deepstack = self.encode_vision(g.pixel_values, g.image_grid_thw)
         hs = []
         with self._capture_last() as store:
@@ -404,6 +489,7 @@ class VDM(nn.Module):
         the effect of sharing the prefix. The image really is re-encoded N
         times here and the prefix really is recomputed on every row.
         """
+        self._full_attention_only("run_independent_batch")
         ids, pos, attn = self._pad_full(g)
         n = g.n_questions
         px = g.pixel_values.to(self.device_str, self.dtype)
@@ -425,6 +511,7 @@ class VDM(nn.Module):
     def run_vision_cache_batch(self, g: PreparedGroup) -> dict[str, torch.Tensor]:
         """Vision encoded once, language side still recomputed per question but
         batched. Isolates batching given visual reuse, without prefix sharing."""
+        self._full_attention_only("run_vision_cache_batch")
         image_embeds, deepstack = self.encode_vision(g.pixel_values, g.image_grid_thw)
         ids, pos, attn = self._pad_full(g)
         ids = ids.to(self.device_str)
@@ -447,6 +534,7 @@ class VDM(nn.Module):
 
     @torch.no_grad()
     def _prefill_prefix(self, g: PreparedGroup):
+        self._full_attention_only("run_prefix_share")
         image_embeds, deepstack = self.encode_vision(g.pixel_values, g.image_grid_thw)
         ids = g.prefix_ids.to(self.device_str)
         emb, vmask = self._embed(ids, image_embeds)
@@ -566,6 +654,11 @@ class VDM(nn.Module):
         """
         mm_token_type_ids = (input_ids == self.image_token_id).to(torch.int32)
         mask = attention_mask
+        if attention_mode == "bidirectional" and self.is_hybrid:
+            raise ValueError(
+                "two-way attention cannot reach a hybrid tower's linear-attention layers, which are "
+                "causal by construction; train with --attention_mode causal"
+            )
         if attention_mode == "bidirectional":
             # Compute 3-D M-RoPE position_ids from the 2-D padding mask BEFORE
             # expanding attention_mask to a 4-D bidirectional mask, since
