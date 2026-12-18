@@ -190,6 +190,10 @@ def hash_source_images(source_dir: str, wanted: set[str], cache_path: str | None
 # ---------------------------------------------------------------------------
 # Benchmark photo sets (never trained on; hashed only to screen them out)
 # ---------------------------------------------------------------------------
+# Bump a set's signature when what it hashes changes, so a stale cache on Drive is
+# rebuilt. gqa_val's first cache (unsigned) also held 10,308 GQA train photos.
+HELDOUT_CACHE_SIGNATURES = {"gqa_val": "val+testdev:v2"}
+
 HELDOUT_SETS = ("gqa_val", "snli_ve_eval", "tallyqa")
 
 
@@ -244,12 +248,32 @@ def snli_ve_eval_ids(download_dir: str) -> set[str]:
     return ids
 
 
+GQA_HELDOUT_SPLITS = ("val", "testdev")
+
+
+def gqa_split_files(root: str, kind: str, splits: Iterable[str] = GQA_HELDOUT_SPLITS) -> list[str]:
+    """Parquet files of the named GQA splits only (kind: "instructions" or "images").
+
+    The GQA download folder is shared with the train replay builder, which puts
+    `train_balanced_*` there too. Globbing `*_balanced_*` once pulled those in:
+    every train image counted as held out, so the replay came out empty and
+    10,308 train photos joined the benchmark screen (corpus_v3, 2026-12-18).
+    """
+    files: list[str] = []
+    for split in splits:
+        files.extend(sorted(glob.glob(os.path.join(root, f"{split}_balanced_{kind}", "*.parquet"))))
+    return files
+
+
 def gqa_val_image_ids(download_dir: str) -> set[str]:
     import pyarrow.parquet as pq
 
-    root = _hf_snapshot("lmms-lab/GQA", ["val_balanced_instructions/*.parquet", "testdev_balanced_instructions/*.parquet"], download_dir)
+    root = _hf_snapshot("lmms-lab/GQA", [f"{s}_balanced_instructions/*.parquet" for s in GQA_HELDOUT_SPLITS], download_dir)
+    files = gqa_split_files(root, "instructions")
+    if len(files) < len(GQA_HELDOUT_SPLITS):
+        raise SystemExit(f"GQA val/testdev instructions missing under {root}: found {files}")
     ids: set[str] = set()
-    for f in glob.glob(os.path.join(root, "*_balanced_instructions", "*.parquet")):
+    for f in files:
         ids.update(str(x) for x in pq.read_table(f, columns=["imageId"]).column("imageId").to_pylist())
     return ids
 
@@ -262,12 +286,15 @@ def build_heldout_index(names: Iterable[str], download_dir: str, cache_dir: str,
         if name not in HELDOUT_SETS:
             raise SystemExit(f"unknown held-out set {name!r}; choose from {HELDOUT_SETS}")
         cache = os.path.join(cache_dir, f"heldout_{name}.npz")
-        got = load_hashes(cache)
+        sig = HELDOUT_CACHE_SIGNATURES.get(name, "")
+        got = load_hashes(cache, signature=sig)
         if got is None:
             log(f"[SCREEN] hashing benchmark photos: {name}")
             if name == "gqa_val":
-                root = _hf_snapshot("lmms-lab/GQA", ["val_balanced_images/*.parquet", "testdev_balanced_images/*.parquet"], download_dir)
-                files = glob.glob(os.path.join(root, "*_balanced_images", "*.parquet"))
+                root = _hf_snapshot("lmms-lab/GQA", [f"{s}_balanced_images/*.parquet" for s in GQA_HELDOUT_SPLITS], download_dir)
+                files = gqa_split_files(root, "images")
+                if not any("testdev_balanced_images" in f for f in files) or not any("val_balanced_images" in f for f in files):
+                    raise SystemExit(f"GQA val/testdev images missing under {root}: found {files}")
                 keys, arr, _ = _hash_many(_parquet_images(files))
             elif name == "tallyqa":
                 root = _hf_snapshot("Schnowflake/TallyQA_short", ["*.parquet", "**/*.parquet"], download_dir)
@@ -279,7 +306,7 @@ def build_heldout_index(names: Iterable[str], download_dir: str, cache_dir: str,
                 members = flickr_zip_members(zpath)
                 with zipfile.ZipFile(zpath) as zf:
                     keys, arr, _ = _hash_many((fid, zf.read(members[fid])) for fid in sorted(ids) if fid in members)
-            save_hashes(cache, keys, arr)
+            save_hashes(cache, keys, arr, signature=sig)
             got = (keys, arr)
         keys, arr = got
         index.extend(arr, [f"{name}:{k}" for k in keys])

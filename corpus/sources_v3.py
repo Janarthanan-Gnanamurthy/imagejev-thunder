@@ -236,8 +236,13 @@ def build_gqa_replay(ctx: BuildContext, limit: int, *, image_shards: int = 3, ma
         c = _id_col(f)
         available.update(str(x) for x in pq.read_table(f, columns=[c]).column(c).to_pylist())
     overlap = available & val_ids
+    print(f"  [gqa] {len(available) - len(overlap):,} train images in {need} shard(s); "
+          f"{len(overlap)} shared with val/testdev dropped", flush=True)
+    # GQA splits by image, so train and val/testdev should share (almost) none.
+    if len(overlap) > max(20, 0.01 * len(available)):
+        raise RuntimeError(f"gqa: {len(overlap):,} of {len(available):,} train images are listed as val/testdev; "
+                           "the held-out id list is wrong (GQA splits by image)")
     available -= val_ids
-    print(f"  [gqa] {len(available):,} train images in {need} shard(s); {len(overlap)} shared with val/testdev dropped", flush=True)
 
     by_image: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
     want = ["id", "imageId", "question", "answer", "types"]
@@ -263,6 +268,8 @@ def build_gqa_replay(ctx: BuildContext, limit: int, *, image_shards: int = 3, ma
         rs = sorted(rs, key=lambda r: str(r["id"]))
         rng.shuffle(rs)
         sel.extend(rs[:max_q_per_image])
+    if not sel:
+        raise RuntimeError("gqa: no train questions matched the downloaded image shards")
     built = _gqa_items_for(sel, ctx.rng("items"))
     keep_ids = {str(r["imageId"]) for r, _, _ in built}
 

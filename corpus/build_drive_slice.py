@@ -201,6 +201,9 @@ def build_one_source(
             download_dir=download_dir,
         )
         rows = spec.builder(ctx, limit)
+        if not rows:
+            # No done.json, so the next run retries instead of skipping an empty source.
+            raise RuntimeError(f"{source_name}: builder returned 0 rows")
         # Pack ONLY images actually referenced by kept rows (zero Drive waste!)
         ref_paths = {r["image_path"] for r in rows}
         store.finalize(ref_paths)
