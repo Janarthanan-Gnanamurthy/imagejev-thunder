@@ -28,19 +28,34 @@ from corpus.schema import (
 _WORD_RE = re.compile(r"[a-z0-9]+")
 
 
-def image_split_bucket(parent_image_id: str, seed: int = 0) -> str:
-    """Deterministic image-level split assignment (94% train, 2.5% calib, 3.5% lockbox)."""
+LOCKBOX_FRAC = 0.035
+
+
+def image_split_bucket(parent_image_id: str, seed: int = 0, calib_frac: float = 0.025) -> str:
+    """Deterministic image-level split assignment.
+
+    The lockbox is always the first 3.5% of the hash range, so a larger calib
+    share (data v3) leaves every lockbox image where it was and only moves
+    images from train into calib.
+    """
     h = hashlib.sha1(f"{seed}\x1f{parent_image_id}".encode("utf-8")).digest()
     val = int.from_bytes(h[:4], "big") / float(2**32)
-    if val < 0.035:
+    if val < LOCKBOX_FRAC:
         return "lockbox"
-    if val < 0.060:
+    if val < LOCKBOX_FRAC + calib_frac:
         return "calib"
     return "train"
 
 
-def is_train_image(parent_image_id: str, seed: int = 0) -> bool:
-    return image_split_bucket(parent_image_id, seed=seed) == "train"
+def is_train_image(parent_image_id: str, seed: int = 0, calib_frac: float = 0.025) -> bool:
+    return image_split_bucket(parent_image_id, seed=seed, calib_frac=calib_frac) == "train"
+
+
+def shape_key(item: dict[str, Any]) -> str:
+    """The calibrator's temperature key: question type and option count."""
+    qt = str(item.get("qtype"))
+    k = len(CLAIM_LABELS) if qt == "claim" else len(item.get("candidates") or [])
+    return f"{qt}|k={k}"
 
 
 def _normalize_text(text: str) -> str:
@@ -214,6 +229,46 @@ def _stratified_cap(
     return kept
 
 
+def _cap_with_shape_floor(
+    rows: list[dict[str, Any]],
+    cap: int,
+    floor: int,
+    seed: int,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Calib cap that first gives every (qtype, K) shape up to `floor` rows.
+
+    Each shape gets its own temperature, so a shape with a few rows gets a noisy
+    one. The floor is filled round-robin across sources inside the shape; the rest
+    of the cap keeps the usual (source, qtype) stratification. Returns the rows and
+    any shapes that could not reach the floor.
+    """
+    if not floor:
+        return _stratified_cap(rows, cap, seed), []
+    by_shape: dict[str, list[int]] = collections.defaultdict(list)
+    for i, r in enumerate(rows):
+        by_shape[shape_key(r)].append(i)
+    short = sorted(s for s, idx in by_shape.items() if len(idx) < floor)
+    if not cap or len(rows) <= cap:
+        return list(rows), short
+    picked: list[int] = []
+    for s in sorted(by_shape):
+        sub = [rows[i] for i in by_shape[s]]
+        order = {id(r): i for r, i in zip(sub, by_shape[s])}
+        picked.extend(order[id(r)] for r in _stratified_cap(sub, floor, seed + len(picked) + 7)[:floor])
+    rng = random.Random(seed)
+    if len(picked) > cap:
+        rng.shuffle(picked)
+        picked = picked[:cap]
+    taken = set(picked)
+    rest = [r for i, r in enumerate(rows) if i not in taken]
+    out = [rows[i] for i in picked]
+    room = cap - len(out)
+    if room > 0:
+        out.extend(_stratified_cap(rest, room, seed + 1)[:room])
+    rng.shuffle(out)
+    return out, short
+
+
 _HELD_OUT_TEMPLATE_REWRITES = {
     # Fixed-template visual classification tasks share identical short question strings
     # across thousands of distinct images. Without split-disjoint phrasings, vdm's
@@ -304,6 +359,82 @@ def _split_diagnostics(rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _photo_screen(
+    train: list[dict[str, Any]],
+    calib: list[dict[str, Any]],
+    lockbox: list[dict[str, Any]],
+    *,
+    photo_hashes: dict[str, Any],
+    benchmark_index: Any,
+    frozen_ids: set[str],
+    max_bits: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    """Drop rows whose photo is a held-out or benchmark photo under another id.
+
+    Lockbox photos are references for calib and train, calib photos for train,
+    and benchmark photos for everything. Frozen lockbox rows are never dropped,
+    only counted, so the frozen lockbox stays identical. A train row that only
+    shares its parent image with a dropped row (a derived legibility tier) goes too.
+    """
+    import numpy as np
+
+    from corpus.heldout_images import HashIndex
+
+    def _hashed(rows: list[dict[str, Any]]) -> list[tuple[int, Any]]:
+        return [(i, photo_hashes[r["image_path"]]) for i, r in enumerate(rows) if r.get("image_path") in photo_hashes]
+
+    def _matches(rows: list[dict[str, Any]], index: Any) -> dict[int, str]:
+        pairs = _hashed(rows)
+        if not pairs or index is None or not len(index):
+            return {}
+        dist, arg = index.nearest(np.stack([h for _, h in pairs]))
+        return {i: index.labels[a] for (i, _), d, a in zip(pairs, dist, arg) if d <= max_bits}
+
+    bench = benchmark_index if benchmark_index is not None else HashIndex()
+    report: dict[str, Any] = {"max_bits": max_bits, "photos_hashed": len(photo_hashes), "benchmark_photos": len(bench)}
+
+    hit_lb = _matches(lockbox, bench)
+    report["lockbox_frozen_matching_benchmark"] = sum(1 for i in hit_lb if lockbox[i]["item_id"] in frozen_ids)
+    lockbox = [r for i, r in enumerate(lockbox) if i not in hit_lb or r["item_id"] in frozen_ids]
+    report["lockbox_dropped_benchmark"] = len(hit_lb) - report["lockbox_frozen_matching_benchmark"]
+
+    ref_cal = HashIndex(bench.hashes.copy(), list(bench.labels))
+    lb_pairs = _hashed(lockbox)
+    if lb_pairs:
+        ref_cal.extend(np.stack([h for _, h in lb_pairs]), ["lockbox"] * len(lb_pairs))
+    hit_cal = _matches(calib, ref_cal)
+    report["calib_dropped"] = dict(collections.Counter("lockbox" if v == "lockbox" else "benchmark" for v in hit_cal.values()))
+    calib = [r for i, r in enumerate(calib) if i not in hit_cal]
+
+    ref_tr = HashIndex(ref_cal.hashes.copy(), list(ref_cal.labels))
+    cal_pairs = _hashed(calib)
+    if cal_pairs:
+        ref_tr.extend(np.stack([h for _, h in cal_pairs]), ["calib"] * len(cal_pairs))
+    hit_tr = _matches(train, ref_tr)
+    kinds = collections.Counter(v if v in ("lockbox", "calib") else "benchmark" for v in hit_tr.values())
+    flagged_parents = {_image_key(train[i]) for i in hit_tr}
+    by_parent = [i for i, r in enumerate(train) if i not in hit_tr and _image_key(r) in flagged_parents]
+    if by_parent:
+        kinds["derived_from_dropped"] = len(by_parent)
+    drop = set(hit_tr) | set(by_parent)
+    report["train_dropped"] = dict(kinds)
+    report["train_dropped_by_source"] = dict(sorted(collections.Counter(str(train[i]["source"]) for i in drop).items()))
+    train = [r for i, r in enumerate(train) if i not in drop]
+    return train, calib, lockbox, report
+
+
+def _shape_support(splits: dict[str, list[dict[str, Any]]], required: list[str], min_support: int) -> dict[str, Any]:
+    counts: dict[str, dict[str, int]] = collections.defaultdict(lambda: {s: 0 for s in splits})
+    for name, rows in splits.items():
+        for r in rows:
+            counts[shape_key(r)][name] += 1
+    for s in required:
+        counts[s]  # noqa: B018 - make the required shapes appear even when absent
+    table = {s: dict(v) for s, v in sorted(counts.items())}
+    gaps = sorted(s for s, v in table.items() if v.get("calib", 0) < min_support and (v.get("train", 0) or s in required))
+    return {"min_support": min_support, "required": sorted(required), "by_shape": table, "calib_gaps": gaps}
+
+
 def assemble_splits_and_audit(
     all_rows: list[dict[str, Any]],
     *,
@@ -311,8 +442,22 @@ def assemble_splits_and_audit(
     calib_cap: int = 3000,
     lockbox_cap: int = 4000,
     seed: int = 0,
+    calib_frac: float = 0.025,
+    calib_shape_floor: int = 0,
+    frozen_lockbox_rows: list[dict[str, Any]] | None = None,
+    lockbox_new_cap: int = 0,
+    photo_hashes: dict[str, Any] | None = None,
+    benchmark_index: Any = None,
+    photo_max_bits: int = 40,
+    required_shapes: list[str] | None = None,
+    min_shape_support: int = 50,
 ) -> dict[str, Any]:
-    """Audit, image-isolate split, dedup, screen contamination, and compute diagnostics."""
+    """Audit, image-isolate split, dedup, screen contamination, and compute diagnostics.
+
+    With `frozen_lockbox_rows` (data v3) the lockbox is those rows verbatim plus
+    up to `lockbox_new_cap` rows from sources the frozen lockbox does not contain,
+    so scores on the frozen part stay comparable with earlier runs.
+    """
     # 1. Structural & ship-rule audit
     audited: list[dict[str, Any]] = []
     audit_drops = collections.Counter()
@@ -332,7 +477,7 @@ def assemble_splits_and_audit(
         if meta.get("train_only"):
             raw_train.append(_set_split_meta(r, "train"))
             continue
-        bucket = image_split_bucket(_image_key(r), seed=seed)
+        bucket = image_split_bucket(_image_key(r), seed=seed, calib_frac=calib_frac)
         if bucket == "lockbox":
             raw_lockbox.append(_set_split_meta(r, "lockbox"))
         elif bucket == "calib":
@@ -340,8 +485,29 @@ def assemble_splits_and_audit(
         else:
             raw_train.append(_set_split_meta(r, "train"))
 
-    calib = _stratified_cap(raw_calib, calib_cap, seed + 101)
-    lockbox = _stratified_cap(raw_lockbox, lockbox_cap, seed + 202)
+    calib, calib_short_shapes = _cap_with_shape_floor(raw_calib, calib_cap, calib_shape_floor, seed + 101)
+
+    frozen_ids: set[str] = set()
+    freeze_report: dict[str, Any] | None = None
+    if frozen_lockbox_rows is not None:
+        frozen = [_set_split_meta(r, "lockbox") for r in frozen_lockbox_rows]
+        frozen_ids = {str(r["item_id"]) for r in frozen}
+        frozen_sources = {str(r["source"]) for r in frozen}
+        built_ids = {str(r["item_id"]) for r in audited}
+        missing = sorted(frozen_ids - built_ids)
+        new_pool = [r for r in raw_lockbox if str(r["source"]) not in frozen_sources]
+        new_rows = _stratified_cap(new_pool, lockbox_new_cap, seed + 202) if lockbox_new_cap else []
+        lockbox = frozen + list(new_rows)
+        freeze_report = {
+            "frozen_rows": len(frozen),
+            "frozen_sources": sorted(frozen_sources),
+            "frozen_missing_from_build": len(missing),
+            "frozen_missing_examples": missing[:5],
+            "new_rows": len(new_rows),
+            "new_sources": sorted({str(r["source"]) for r in new_rows}),
+        }
+    else:
+        lockbox = _stratified_cap(raw_lockbox, lockbox_cap, seed + 202)
 
     # 3. Exact dedup within each split
     def _dedup_exact(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
@@ -361,7 +527,22 @@ def assemble_splits_and_audit(
     calib, _ = _dedup_exact(calib)
     lockbox, _ = _dedup_exact(lockbox)
 
-    # 4. Screen train against calib + lockbox + external eval sets (exact, image, near-dup)
+    # A frozen lockbox decided its images under its own build; keep calib off them.
+    lockbox_imgs = {_image_key(r) for r in lockbox}
+    calib_before = len(calib)
+    calib = [r for r in calib if _image_key(r) not in lockbox_imgs]
+    calib_dropped_lockbox_image = calib_before - len(calib)
+
+    # 4. Photo screen: the same photo under another source id, and benchmark photos
+    photo_report = None
+    if photo_hashes:
+        train_uniq, calib, lockbox, photo_report = _photo_screen(
+            train_uniq, calib, lockbox,
+            photo_hashes=photo_hashes, benchmark_index=benchmark_index,
+            frozen_ids=frozen_ids, max_bits=photo_max_bits,
+        )
+
+    # 5. Screen train against calib + lockbox + external eval sets (exact, image, near-dup)
     heldout = list(calib) + list(lockbox) + list(external_eval_rows or [])
     screen = _ContaminationScreen(heldout)
     train_clean: list[dict[str, Any]] = []
@@ -397,20 +578,27 @@ def assemble_splits_and_audit(
         "image_overlap_train_calib": 0,
         "image_overlap_train_lockbox": 0,
         "image_overlap_calib_lockbox": 0,
+        "calib_frac": calib_frac,
+        "calib_shape_floor": calib_shape_floor,
+        "calib_shapes_below_floor": calib_short_shapes,
+        "calib_dropped_lockbox_image": calib_dropped_lockbox_image,
+        "lockbox_freeze": freeze_report,
+        "photo_screen": photo_report,
     }
+    splits = {"train": train_clean, "calib": calib, "lockbox": lockbox}
     manifest = {
         "seed": seed,
-        "splits": {
-            "train": _split_diagnostics(train_clean),
-            "calib": _split_diagnostics(calib),
-            "lockbox": _split_diagnostics(lockbox),
-        },
+        "splits": {name: _split_diagnostics(rows) for name, rows in splits.items()},
+        "shape_support": _shape_support(splits, list(required_shapes or []), min_shape_support),
         "audit": audit_report,
     }
+    if freeze_report is not None:
+        manifest["splits"]["lockbox_frozen"] = _split_diagnostics([r for r in lockbox if r["item_id"] in frozen_ids])
     return {
         "train": train_clean,
         "calib": calib,
         "lockbox": lockbox,
+        "lockbox_frozen": [r for r in lockbox if r["item_id"] in frozen_ids] if freeze_report is not None else None,
         "manifest": manifest,
         "audit_report": audit_report,
     }

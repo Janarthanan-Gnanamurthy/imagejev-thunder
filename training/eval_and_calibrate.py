@@ -190,7 +190,10 @@ def _score_split(
                     flush=True,
                 )
         fh.flush()
-    return existing
+    # The cache can hold rows of another corpus's split (a run dir re-scored on
+    # corpus_v3); only this split's items count.
+    wanted = {it["item_id"] for it in items}
+    return [r for r in existing if r["item_id"] in wanted]
 
 
 def _summarize_metrics(
@@ -468,6 +471,20 @@ def main() -> None:
         ),
     }
 
+    # Data v3 keeps corpus_v2's lockbox verbatim inside its own (lockbox_frozen.jsonl).
+    # Report that part separately: it is the number comparable with v1, v2 and the
+    # RLCD pilot. The rest is the new sources (claims, GQA, counting, new families).
+    frozen_path = os.path.join(args.local_corpus, "lockbox_frozen.jsonl")
+    if os.path.isfile(frozen_path):
+        frozen_ids = {json.loads(l)["item_id"] for l in open(frozen_path, encoding="utf-8") if l.strip()}
+        for part, keep in (("frozen", True), ("new", False)):
+            rows_p = [r for r in trained_lb if (r["item_id"] in frozen_ids) == keep]
+            if rows_p:
+                summary[f"lockbox_{part}_trained_calibrated"] = _summarize_metrics(
+                    rows_p, calibrator_head=head, rules=rules, probabilities_fn=probabilities,
+                    ece_fn=expected_calibration_error,
+                )
+
     max_ece = float(rules.get("max_ece", 0.05))
     cal_ece = summary["lockbox_trained_calibrated"]["overall"]["ece"]
     summary["ece_gate_passed"] = bool(argmax_ok and cal_ece <= max_ece)
@@ -483,6 +500,11 @@ def main() -> None:
     print("Trained (raw)      :", summary["lockbox_trained_raw"]["overall"], flush=True)
     print("Trained (calibrated):", summary["lockbox_trained_calibrated"]["overall"], flush=True)
     print(f"Argmax preserved   : {argmax_ok} | ECE <= {max_ece}: {summary['ece_gate_passed']}", flush=True)
+    if "lockbox_frozen_trained_calibrated" in summary:
+        print("Frozen v2 part (cal):", summary["lockbox_frozen_trained_calibrated"]["overall"],
+              "<- compare with v1 0.923, v2 0.9215, RLCD-pilot CE 0.9193", flush=True)
+    if "lockbox_new_trained_calibrated" in summary:
+        print("New-source part (cal):", summary["lockbox_new_trained_calibrated"]["overall"], flush=True)
     print("\nBy qtype (calibrated):", flush=True)
     for k, v in summary["lockbox_trained_calibrated"]["by_qtype"].items():
         b_acc = summary["lockbox_base"]["by_qtype"].get(k, {}).get("accuracy") if summary["lockbox_base"] else None

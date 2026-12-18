@@ -71,8 +71,12 @@ BAD_ANSWERS = frozenset(
 
 def clean_answer(text: str) -> str:
     s = " ".join(str(text or "").strip().split())
-    # Strip trailing sentence period unless it's a decimal or abbreviation
-    if s.endswith(".") and len(s) > 1 and not s[-2].isdigit():
+    # Strip a trailing sentence period. The_cauldron ends every short answer
+    # with one ("3.", "Sculpture."). This used to keep it after a digit, so
+    # "3." never parsed as a number and corpus_v2 lost VQAv2 counting and the
+    # count/score forms of CLEVR, DVQA, InfographicVQA and TAT-QA. A number
+    # never ends in ".", so stripping it is always safe.
+    if s.endswith(".") and len(s) > 1:
         s = s[:-1].strip()
     return s
 

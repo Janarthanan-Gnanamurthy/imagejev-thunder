@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import json
 import os
 import shutil
@@ -90,6 +91,37 @@ def _rewrite_manifest(
     return kept, missing
 
 
+STAMP = "STAGED_FROM.json"
+
+
+def corpus_stamp(drive: str) -> dict[str, str]:
+    """Which built corpus a staged copy came from: its Drive path and manifest hash."""
+    man = os.path.join(drive, "manifests", "corpus_manifest.json")
+    digest = hashlib.sha256(open(man, "rb").read()).hexdigest() if os.path.isfile(man) else ""
+    return {"drive": os.path.abspath(drive).rstrip("/\\"), "corpus_manifest_sha256": digest}
+
+
+def staged_matches(drive: str, local: str) -> bool:
+    path = os.path.join(local, STAMP)
+    if not os.path.isfile(path):
+        return False
+    try:
+        return json.load(open(path, encoding="utf-8")) == corpus_stamp(drive)
+    except Exception:
+        return False
+
+
+def source_dirs_of(drive: str) -> list[str]:
+    """Every source directory a corpus draws on (data v3 reuses corpus_v2's sources/ in place)."""
+    roots_file = os.path.join(drive, "manifests", "source_roots.json")
+    if os.path.isfile(roots_file):
+        with open(roots_file, encoding="utf-8") as fh:
+            return [d for _, d in sorted(json.load(fh)["sources"].items())]
+    sources_dir = os.path.join(drive, "sources")
+    return [os.path.join(sources_dir, n) for n in sorted(os.listdir(sources_dir))
+            if os.path.isdir(os.path.join(sources_dir, n))]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Stage Drive tar-sharded corpus onto Colab local SSD for fast training."
@@ -105,17 +137,18 @@ def main() -> None:
     args = parser.parse_args()
 
     t0 = time.time()
-    sources_dir = os.path.join(args.drive, "sources")
     manifests_dir = os.path.join(args.drive, "manifests")
     images_root = os.path.join(args.local, "images")
     os.makedirs(images_root, exist_ok=True)
+    stamp_path = os.path.join(args.local, STAMP)
+    if os.path.isfile(stamp_path):
+        os.remove(stamp_path)          # a half-finished restage must not look complete
 
     tar_jobs: list[tuple[str, str]] = []
     loose_count = 0
-    for name in sorted(os.listdir(sources_dir)):
-        sdir = os.path.join(sources_dir, name)
+    for sdir in source_dirs_of(args.drive):
         if not os.path.isdir(sdir):
-            continue
+            raise SystemExit(f"source directory {sdir} listed by the corpus is missing")
         tars = sorted(f for f in os.listdir(sdir) if f.endswith(".tar"))
         for tf in tars:
             tar_jobs.append((os.path.join(sdir, tf), images_root))
@@ -136,9 +169,12 @@ def main() -> None:
         flush=True,
     )
 
-    for split in ("train", "calib", "lockbox"):
+    for split in ("train", "calib", "lockbox", "lockbox_frozen"):
         src_j = os.path.join(manifests_dir, f"{split}.jsonl")
+        dst_stale = os.path.join(args.local, f"{split}.jsonl")
         if not os.path.isfile(src_j):
+            if os.path.isfile(dst_stale):
+                os.remove(dst_stale)   # left over from another corpus
             continue
         dst_j = os.path.join(args.local, f"{split}.jsonl")
         kept, missing = _rewrite_manifest(
@@ -154,6 +190,8 @@ def main() -> None:
         src_m = os.path.join(manifests_dir, meta_file)
         if os.path.isfile(src_m):
             shutil.copy2(src_m, os.path.join(args.local, meta_file))
+    with open(stamp_path, "w", encoding="utf-8") as fh:
+        json.dump(corpus_stamp(args.drive), fh, indent=2)
 
     print(
         f"\nSTAGE_DONE in {time.time() - t0:.1f}s\n"

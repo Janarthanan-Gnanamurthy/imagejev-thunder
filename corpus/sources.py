@@ -67,17 +67,27 @@ class BuildContext:
     store: SourceImageStore
     seed: int
     streaming: bool = True
+    download_dir: str = ""        # local SSD cache for whole-file downloads (data v3 sources)
 
     def rng(self, *parts: object) -> random.Random:
         return random.Random(stable_id(self.seed, self.source, *parts))
 
 
-def _load_hf(repo: str, config: str | None, split: str, streaming: bool):
-    ds = (
-        load_dataset(repo, config, split=split, streaming=streaming)
-        if config
-        else load_dataset(repo, split=split, streaming=streaming)
-    )
+def _cauldron_shards(subset: str, reverse: bool = False) -> list[str]:
+    from huggingface_hub import list_repo_files
+
+    files = [f for f in list_repo_files("HuggingFaceM4/the_cauldron", repo_type="dataset")
+             if f.startswith(f"{subset}/") and f.endswith(".parquet")]
+    return sorted(files, reverse=reverse)
+
+
+def _load_hf(repo: str, config: str | None, split: str, streaming: bool, data_files: list[str] | None = None):
+    if data_files:
+        ds = load_dataset(repo, data_files=data_files, split=split, streaming=streaming)
+    elif config:
+        ds = load_dataset(repo, config, split=split, streaming=streaming)
+    else:
+        ds = load_dataset(repo, split=split, streaming=streaming)
     # Keep images as raw compressed bytes so duplicate shared images (e.g. DocVQA,
     # RICO-ScreenQA, ChartQA) hit SourceImageStore._raw_cache WITHOUT PIL decoding!
     feats = getattr(ds, "features", None) or {}
@@ -908,15 +918,30 @@ def _iter_cauldron_extractive(
     score_prob: float = 0.55,
     only_count_or_yesno: bool = False,
     split_ctx: bool = False,
+    only_count: bool = False,
+    reverse_shards: bool = False,
+    max_count: int = 30,
 ) -> list[dict[str, Any]]:
-    ds = _load_hf("HuggingFaceM4/the_cauldron", subset, "train", ctx.streaming)
+    if reverse_shards:
+        # Read the subset's last parquet shards first, away from the rows an earlier
+        # source over the same subset read from the front (no bytes downloaded to skip).
+        ds = _load_hf("HuggingFaceM4/the_cauldron", None, "train", ctx.streaming,
+                      data_files=_cauldron_shards(subset, reverse=True))
+    else:
+        ds = _load_hf("HuggingFaceM4/the_cauldron", subset, "train", ctx.streaming)
     scan_cap = max(int(limit * 1.45), 180) if limit else 0
     prog = _Progress(ctx.source, scan_cap)
     pool = TemplateShapePool()
     buffered: list[tuple[str, str, str, str, str, str]] = []
+    image_failures = 0
     for i, r in enumerate(ds):
         if scan_cap and len(buffered) >= scan_cap:
             break
+        if image_failures >= 200 and not buffered:
+            # e.g. the cauldron's clevr_math stores dead build-machine paths, not bytes;
+            # stop before streaming the whole subset for nothing.
+            raise RuntimeError(f"{ctx.source}: the first {image_failures} usable records of cauldron "
+                               f"'{subset}' had no decodable image")
         imgs = r.get("images") or []
         texts = r.get("texts") or []
         if not imgs or not texts:
@@ -933,10 +958,12 @@ def _iter_cauldron_extractive(
                 s_ctx, q = "", strip_cauldron_boilerplate(turn.get("user", ""))
             if not q:
                 continue
-            if only_count_or_yesno:
+            if only_count_or_yesno or only_count:
                 yn = parse_yesno(ans)
                 val, pfx, sfx = parse_number(ans)
-                is_cnt = val is not None and isinstance(val, int) and not pfx and not sfx and 0 <= val <= 30 and bool(_COUNT_Q_RE.search(q))
+                is_cnt = val is not None and isinstance(val, int) and not pfx and not sfx and 0 <= val <= max_count and bool(_COUNT_Q_RE.search(q))
+                if only_count and not is_cnt:
+                    continue
                 if yn is None and not is_cnt:
                     continue
             turns_to_use.append((t_idx, s_ctx, q, ans))
@@ -945,6 +972,7 @@ def _iter_cauldron_extractive(
             continue
         stored = ctx.store.add_image(imgs[0])
         if stored is None:
+            image_failures += 1
             continue
         img_id, rel_path, _ = stored
         for t_idx, s_ctx, q, ans in turns_to_use:

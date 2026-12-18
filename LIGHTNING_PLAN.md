@@ -13,7 +13,7 @@ L4 estimates; measure them in the smoke run before the long run.
 | "reads its prompt two-way (its full-attention layers see the whole prompt), as it was trained" | card | **done**: per-layer-type mask, two-way on the 8 full-attention layers |
 | "dual-mode weights (two-way recommended default, one-way available)" | v1.3 commit | `--attention-mode both` (half the steps two-way); eval `--read-mode` |
 | Output head in float32 | card | **done**: option logits computed in fp32 from the head rows |
-| Images ≤ 1,638,400 px (~1,600 tokens) | card | needs corpus at max side 2048 (Phase C) |
+| Images ≤ 1,638,400 px (~1,600 tokens) | card | needs corpus at max side 2048 (deferred, see Phase C) |
 | Image re-read at 3,276,800 px when top prob < 0.80, mean of the two reads | card | to build (Phase E) |
 | Residual calibration head on layers 10/16/21/26, fitted on 498,334 answers from 705 task families | `calhead_4b_yfr.json` | head exists (same layers); our calib split is 3,000 rows |
 | Per-type temperatures by option count, separate image temperatures | `calhead_4b_yfr.json` | exists (`qtype\|k` with fallbacks) |
@@ -70,21 +70,49 @@ the way H2O does.
 
 **Gate:** ≤ ~5 s/step at batch 4 × accum 2 (v1: 4.6). If not, fix it before Phase D.
 
-### C. Data v3 (CPU runtime only, no GPU units)
-| Item | Why | Size |
+### C. Data v3 (CPU runtime only, no GPU units): builder written, not yet run on Colab
+`build_drive_slice.py --preset v3` (cell in `build_drive_slice.ipynb`). It merges
+the v2 sources in place and builds only the new ones.
+
+| Item | Why | Built as |
 |---|---|---|
-| `claim` rows (entailment / neutral / contradiction), licensed, image-isolated from gate splits by `dedup.py` | SNLI-VE accuracy and ECE | ≥ 20k train, ≥ 500 calib |
-| GQA + SNLI-VE replay (CORPUS_PLAN row 21) | v2 dropped it and regressed both gates | ~15k |
-| Counting rows from licensed non-TallyQA sources | TallyQA 0.40 is the weakest capability | ~10k |
-| More task families per use case | Breadth is what the lockbox can't measure | as many as the audit passes |
-| Calib split 3k → ~20k, stratified on qtype × K × use case | every shape gets its own temperature; H2O fit on 498k | CPU only |
-| Store images at max side 2048, not 1024 | 1.6M px training/eval and the 3.28M px re-read are impossible at 1024 (~1M px max) | ~2× Drive space |
+| `claim` rows (entailment / neutral / contradiction) | SNLI-VE accuracy and ECE | `snli_ve`, 26k: SNLI-VE train, up to 3 pairs per Flickr30k image, label-balanced; dev/test images excluded |
+| GQA replay (CORPUS_PLAN row 21) | v2 dropped it and regressed the gate | `gqa`, 15k: train_balanced in the gate format, K in {2,3,4,5,6,8}; val/testdev images excluded |
+| Counting from licensed non-TallyQA sources | TallyQA 0.45 is the weakest capability | `clevr_count` + `vqav2_count`, 8k each, from the cauldron subsets' last shards (v2 read the first) |
+| More task families | Breadth is what the lockbox can't measure | `tqa` 6k, `intergps` 3k, `cocoqa` 8k |
+| Calib split 3k → 8k, with a 300-row floor per gate shape | every gate shape gets its own temperature | 5% of images, capped at 8k |
+| Lockbox | v1, v2 and the pilot must stay comparable | v2's 4,000 rows verbatim plus up to 2,000 new-source rows; eval reports the frozen part on its own |
+| Photo screen | ids are per-source, so the same COCO/VG/Flickr photo could cross splits or match a gate photo | 256-bit dHash at ≤ 40 bits against GQA val/testdev, SNLI-VE dev/test, TallyQA and the other splits |
+
+Why calib stops at 8k and not 20k: every calib row is scored at each eval (~0.18
+L4-s per row), so 20k would add about an hour of L4 to every eval. The fit only
+needs each gate shape covered, which the floor guarantees.
+
+Photo-screen threshold, measured on 300 Flickr30k photos: re-encodes, resizes
+and PNG round-trips of the same photo are at most 30 bits apart (p99 ≤ 20).
+Different photos are at least 71 bits apart (median nearest neighbour 99). A 2% crop
+moves the hash 30–49 bits, so crops are not caught.
+
+Bugs found while building it, both affecting corpus_v2:
+- `clean_answer("3.")` kept the period, so the cauldron's numeric answers never parsed.
+  v2 got **no VQAv2 counting rows** and lost the count forms of CLEVR, DVQA,
+  InfographicVQA and TAT-QA.
+- Seven cauldron brevity suffixes were not stripped. Two are whole lines; five
+  are on the question's own line, on about half of CLEVR's turns.
+
+Both are fixed for newly built sources. The reused v2 sources are left as they are,
+so the frozen lockbox stays exact.
+
+**Deferred: storing images at max side 2048.** This needs a split key that
+survives re-encoding: image ids are content hashes, so re-encoded images change
+id and would re-split. Do it once 1.6M px training is actually scheduled (Phase D).
 
 Never train on ImageJevBench, JevBench, TextVQA or TallyQA.
 `box` stays out: H2O answers it by constrained generation, not the letter readout.
 
-**Gate:** the gap report lists every qtype × K shape with support in calib, and
-dedup reports 0 overlap with eval and the lockbox.
+**Gate:** the build's shape-support table shows calib ≥ 50 for every gate shape,
+the audit reports 0 image overlap between splits, and the photo screen reports
+what it dropped.
 
 ### D. Training run (≈ 9–12 h L4)
 - Fresh LoRA, r = 16, on q/k/v/o, MLP and the Gated DeltaNet projections. The
@@ -131,8 +159,10 @@ preserved.
 - **Full fine-tune.** 4B params with AdamW needs about 56 GB, more than an
   L4's 24 GB. A merged LoRA ships in the same format.
 - **Training the vision tower.** Project rule.
-- **RL by assumption.** It is being tested instead: [RLCD.md](RLCD.md) is a pre-registered pilot,
-  RLCD stage 1 with rationales against CE on the same 3,200 questions.
+- **RL.** Tested in a pre-registered pilot ([RLCD.md](RLCD.md), 2026-12-18): RLCD stage 1
+  against CE on the same 3,200 questions. The rationales collapsed to empty after
+  step 300, and the result was level with CE (lockbox 0.9183 vs 0.9193) at 5× the training cost.
+  Kept out of the recipe.
 - **Thinking / reasoning.** H2O piloted it, found no gain, and ships no router.
 - **Option-order averaging or permutation.** H2O ships it off, and v1 tests
   showed no order sensitivity.

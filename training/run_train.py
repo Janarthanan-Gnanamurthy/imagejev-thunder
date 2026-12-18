@@ -74,12 +74,20 @@ def find_latest_checkpoint(run_dir: str) -> tuple[str | None, int]:
 
 
 def ensure_staged(drive_corpus: str, local_corpus: str, workers: int) -> None:
-    """Unpack Drive tar shards to local SSD once per Colab session."""
-    train_local = os.path.join(local_corpus, "train.jsonl")
-    images_local = os.path.join(local_corpus, "images")
-    if os.path.isfile(train_local) and os.path.isdir(images_local) and os.listdir(images_local):
+    """Unpack Drive tar shards to local SSD once per Colab session.
+
+    The staged copy is reused only if its stamp names this Drive corpus and the
+    same manifest. Otherwise a session that staged corpus_v2 would silently
+    train a corpus_v3 run on v2 rows.
+    """
+    from corpus.stage_from_drive import staged_matches
+
+    if staged_matches(drive_corpus, local_corpus):
         print(f"[STAGE] Reusing already-staged local corpus at {local_corpus}", flush=True)
         return
+    if os.path.isfile(os.path.join(local_corpus, "train.jsonl")):
+        print(f"[STAGE] {local_corpus} holds another corpus (or predates staging stamps); restaging "
+              f"from {drive_corpus}. Images already on disk are kept.", flush=True)
     stager = os.path.join(_REPO_ROOT, "corpus", "stage_from_drive.py")
     cmd = [
         sys.executable,

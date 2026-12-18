@@ -23,6 +23,53 @@ same labels". Its gains come from the rationale: on GSM8K-Verify, RLCD decided
 The paper's own v2: "a second stage that also reinforced the rationales gave no
 detectable improvement."
 
+## Result (Colab L4, 2026-12-18)
+
+**RLCD did not test reasoning: the rationales collapsed.** What the pilot
+actually compared is CE against a Brier-trained direct scorer, and the two came
+out level. The expected verdict under `rlcd_decision.json` is *keep CE +
+temperature*. `compare_rlcd.py` has not been run yet, because the Colab cell died
+in the optional base-reference step that runs before it. It is CPU-only:
+
+```bash
+python training/compare_rlcd.py --control {R}/rlcd_pilot_ce \
+    --candidate {R}/rlcd_pilot_rlcd --candidate-tag reason
+```
+
+Rationale length during RLCD training (sampled, mean tokens):
+
+| step | 25 | 100 | 200 | 300 | 325 | 350 | 375 | 400 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| tokens | 57.1 | 41.7 | 44.4 | 37.3 | 28.7 | 5.2 | 2.2 | 2.2 |
+| empty | 1.3% | 0% | 0.3% | 0.5% | 3.1% | 66% | 90% | 94% |
+
+The collapse follows the step-300 stage switch (image_amend_2, LR back to
+1e-4). Training accuracy held at 0.90–0.93 throughout. At eval, greedy
+rationales were empty on 92.6% of calib/lockbox items and on every GQA,
+SNLI-VE and TallyQA item.
+
+| | CE (`c_ce`) | RLCD (`reason`) |
+|---|---:|---:|
+| Train time, 400 steps | 1.2 h (10.5 s/step, 13.7 GiB) | 6.1 h (55–60 s/step, 17.2 GiB) |
+| Lockbox acc (n=4,000) | 0.9193 | 0.9183 |
+| Lockbox ECE raw / cal | 0.0377 / 0.0135 | 0.0121 / 0.0145 |
+| Lockbox Brier cal | 0.1198 | 0.1181 |
+| Lockbox NLL cal | 0.2195 | 0.2146 |
+| GQA (cal ECE) | 0.8879 (0.031) | 0.8822 (0.041) |
+| SNLI-VE (cal ECE) | 0.6420 (0.194) | 0.6640 (0.170) |
+| TallyQA | 0.4458 | 0.4518 |
+
+Both arms fail the GQA and SNLI-VE gates. Neither arm has seen a `claim` row
+or GQA replay; that is data v3 (LIGHTNING_PLAN.md Phase C), not RL.
+
+**A side result:** the CE arm (3,200 questions, 400 steps, 1.2 L4 h) matches
+`thunder_v2_a100`'s full-epoch lockbox (0.9215, 6 A100 h). It is a cheap dev loop
+for checking data changes before a full run.
+
+**Not pursued:** stage 2, a KL anchor on rationale length, or a lower LR after
+the stage switch. Keeping rationales alive would cost another ~6 L4 h per try,
+for a method whose no-rationale limit is the Brier loss we already have.
+
 ## Design
 
 Both arms start from base Qwen3.5-4B with a fresh LoRA (r 16). They see the
@@ -92,7 +139,7 @@ python training/compare_rlcd.py --control $R/rlcd_pilot_ce --candidate $R/rlcd_p
   collapses to `c_brier`.
 - s/step: multiply by 400 for the arm's cost.
 
-## Cost (L4, estimates; the smoke run replaces them)
+## Cost (L4, estimates made before the run; measured numbers are in Result)
 
 | Step | Estimate |
 |---|---|
@@ -120,4 +167,4 @@ training cost, at the price of less power. Change both arms together.
 - `train.py --variant rlcd` and `--variant c_ce` run end to end;
 - `compare_rlcd.py` adopts a clearly better arm and rejects a worse one.
 
-Real-GPU speed and behaviour are unmeasured.
+Real-GPU numbers are in Result above.

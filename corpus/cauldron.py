@@ -28,7 +28,23 @@ _SUFFIX_LINES = (
     "give a concise answer",
     "provide a concise answer",
     "answer the question using a single word or phrase",
+    # Two of the_cauldron's eight brevity suffixes were missing, so about a
+    # quarter of corpus_v2 short-answer questions still end in one of them.
+    "be succinct",
+    "write a very short answer",
 )
+
+# CLEVR's turns end with one of these on the question's own line ("... sphere?
+# Make the answer very short."), about half of them. Measured on the subset's
+# last shard; the line-based strip above never saw them.
+_INLINE_SUFFIXES = (
+    "provide a succinct answer",
+    "offer a very short reply",
+    "make the answer very short",
+    "your answer should be compact",
+    "your response must be concise",
+)
+_INLINE_TAIL_RE = re.compile(r"^(?P<head>.*[?.!])\s+(?P<tail>[^?.!\n]+)[.!]?\s*$", re.DOTALL)
 
 _MC_HEADER_RE = re.compile(
     r"^\s*(?:Question:\s*)?(?P<q>.*?)\n\s*(?:Choices|Options):\s*\n(?P<opts>.*)",
@@ -49,6 +65,14 @@ def strip_cauldron_boilerplate(user_text: str) -> str:
         else:
             break
     text = "\n".join(lines).strip()
+    while True:
+        m = _INLINE_TAIL_RE.match(text)
+        if not m:
+            break
+        tail = m.group("tail").strip().lower()
+        if not any(tail == s or tail.startswith(s) for s in (*_INLINE_SUFFIXES, *_SUFFIX_LINES)):
+            break
+        text = m.group("head").strip()
     if text.lower().startswith("question:"):
         text = text[len("question:") :].strip()
     return text

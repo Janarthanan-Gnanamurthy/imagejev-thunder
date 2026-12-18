@@ -2,6 +2,12 @@
 
 Target: train a 4B visual decision model (`Qwen/Qwen3-VL-4B-Instruct` + frozen vision tower + language-tower LoRA) on Google Colab (L4 GPU) that outperforms `visual-jev-4b-raw` and closes the gap to `H2O-Lightning-4B` (66.2 capability on ImageJevBench v0.3), while preserving GQA val >= 0.89 and SNLI-VE >= 0.78.
 
+> **corpus_v3 (2026-12-18):** `build_drive_slice.py --preset v3` builds `corpus_v3` on top of this
+> corpus. It adds claims, GQA replay, counting and three task families, an 8k calib split with
+> per-shape floors, a cross-source photo screen, and v2's lockbox kept verbatim. This document
+> describes v2; the v3 additions and the two v2 parsing bugs they exposed are in
+> [LIGHTNING_PLAN.md](LIGHTNING_PLAN.md), Phase C.
+
 ---
 
 ## 1. Autopsy of the Original `build_drive_slice.py`
