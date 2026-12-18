@@ -264,7 +264,24 @@ def main() -> None:
         action="store_true",
         help="Do not capture readout residuals; the calibrator then uses logit statistics and temperatures only.",
     )
+    ap.add_argument(
+        "--out-tag",
+        default="",
+        help="Write to eval_<tag>/, calibrator_<tag>.json and eval_summary_<tag>.json so a probe run "
+        "(e.g. another --max-pixels) neither reuses nor overwrites the main eval.",
+    )
     args = ap.parse_args()
+    suffix = f"_{args.out_tag}" if args.out_tag else ""
+
+    # Cached predictions do not record resolution: refuse to mix them across --max-pixels.
+    prior_summary = os.path.join(args.run_dir, f"eval_summary{suffix}.json")
+    if os.path.isfile(prior_summary):
+        prior_px = json.load(open(prior_summary, encoding="utf-8")).get("max_pixels")
+        if prior_px is not None and int(prior_px) != args.max_pixels:
+            raise SystemExit(
+                f"{prior_summary} was scored at max_pixels={prior_px}, this run asks for {args.max_pixels}. "
+                f"Pass --out-tag (e.g. --out-tag px{args.max_pixels}) so cached rows are not mixed."
+            )
 
     apply_vdm_overlay(args.vdm_code)
     sys.path.insert(0, args.vdm_code)
@@ -312,7 +329,7 @@ def main() -> None:
 
         print(f"[CALIB] Capturing readout residuals at layers {list(layers)}", flush=True)
 
-    eval_dir = os.path.join(args.run_dir, "eval")
+    eval_dir = os.path.join(args.run_dir, f"eval{suffix}")
     os.makedirs(eval_dir, exist_ok=True)
     calib_preds_path = os.path.join(eval_dir, "calib_preds.jsonl")
     lockbox_preds_path = os.path.join(eval_dir, "lockbox_preds.jsonl")
@@ -328,7 +345,7 @@ def main() -> None:
     calib_records = records_from_predictions(trained_calib)
     fitted = fit_calibrator(calib_records, rules, seed=args.seed)
     head = fitted["head"]
-    calib_out = os.path.join(args.run_dir, "calibrator.json")
+    calib_out = os.path.join(args.run_dir, f"calibrator{suffix}.json")
     with open(calib_out, "w", encoding="utf-8") as fh:
         json.dump(head, fh, indent=2)
         fh.write("\n")
@@ -390,7 +407,7 @@ def main() -> None:
     cal_ece = summary["lockbox_trained_calibrated"]["overall"]["ece"]
     summary["ece_gate_passed"] = bool(argmax_ok and cal_ece <= max_ece)
 
-    summary_path = os.path.join(args.run_dir, "eval_summary.json")
+    summary_path = prior_summary
     with open(summary_path, "w", encoding="utf-8") as fh:
         json.dump(summary, fh, indent=2)
         fh.write("\n")

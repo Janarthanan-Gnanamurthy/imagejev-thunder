@@ -274,7 +274,24 @@ def main() -> None:
         action="store_true",
         help="Do not capture residuals for a residual calibrator; reuse cached rows as they are.",
     )
+    ap.add_argument(
+        "--out-tag",
+        default="",
+        help="Read calibrator_<tag>.json and write eval_<tag>/ and paper_gates_<tag>.json, matching "
+        "eval_and_calibrate.py --out-tag, so a probe run neither reuses nor overwrites the main eval.",
+    )
     args = ap.parse_args()
+    suffix = f"_{args.out_tag}" if args.out_tag else ""
+
+    # Cached predictions do not record resolution: refuse to mix them across --max-pixels.
+    out_summary = os.path.join(args.run_dir, f"paper_gates{suffix}.json")
+    if os.path.isfile(out_summary):
+        prior_px = json.load(open(out_summary, encoding="utf-8")).get("max_pixels")
+        if prior_px is not None and int(prior_px) != args.max_pixels:
+            raise SystemExit(
+                f"{out_summary} was scored at max_pixels={prior_px}, this run asks for {args.max_pixels}. "
+                f"Pass --out-tag (e.g. --out-tag px{args.max_pixels}) so cached rows are not mixed."
+            )
 
     apply_vdm_overlay(args.vdm_code)
     if args.vdm_code not in sys.path:
@@ -297,7 +314,7 @@ def main() -> None:
         raise SystemExit(f"LoRA weights not found at {lora_dir}")
 
     calibrator_head = None
-    calib_file = os.path.join(args.run_dir, "calibrator.json")
+    calib_file = os.path.join(args.run_dir, f"calibrator{suffix}.json")
     if os.path.isfile(calib_file):
         calibrator_head = json.load(open(calib_file, encoding="utf-8"))
         print(f"[CALIB] Loaded calibrator from {calib_file}", flush=True)
@@ -328,7 +345,7 @@ def main() -> None:
 
             print(f"[CALIB] Residual calibrator: capturing readout residuals at layers {list(layers)}", flush=True)
 
-    eval_dir = os.path.join(args.run_dir, "eval")
+    eval_dir = os.path.join(args.run_dir, f"eval{suffix}")
     os.makedirs(eval_dir, exist_ok=True)
     out_jsonl = os.path.join(eval_dir, "paper_preds.jsonl")
 
@@ -487,7 +504,6 @@ def main() -> None:
         "ship_gates_passed": gates_ok,
         "benchmarks": results,
     }
-    out_summary = os.path.join(args.run_dir, "paper_gates.json")
     with open(out_summary, "w", encoding="utf-8") as fh:
         json.dump(payload, fh, indent=2)
         fh.write("\n")
