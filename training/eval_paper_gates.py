@@ -280,18 +280,39 @@ def main() -> None:
         help="Read calibrator_<tag>.json and write eval_<tag>/ and paper_gates_<tag>.json, matching "
         "eval_and_calibrate.py --out-tag, so a probe run neither reuses nor overwrites the main eval.",
     )
+    ap.add_argument(
+        "--read-mode",
+        choices=("causal", "bidirectional"),
+        default="causal",
+        help="How the model reads each prompt; use the same mode as eval_and_calibrate.py.",
+    )
+    ap.add_argument(
+        "--rationale",
+        choices=("off", "greedy", "sample"),
+        default="off",
+        help="RLCD read, as in eval_and_calibrate.py; rationales are cached per benchmark.",
+    )
+    ap.add_argument("--rationale-max-tokens", type=int, default=256)
+    ap.add_argument("--gen-batch", type=int, default=32)
     args = ap.parse_args()
     suffix = f"_{args.out_tag}" if args.out_tag else ""
 
     # Cached predictions do not record resolution: refuse to mix them across --max-pixels.
     out_summary = os.path.join(args.run_dir, f"paper_gates{suffix}.json")
     if os.path.isfile(out_summary):
-        prior_px = json.load(open(out_summary, encoding="utf-8")).get("max_pixels")
-        if prior_px is not None and int(prior_px) != args.max_pixels:
+        prior = json.load(open(out_summary, encoding="utf-8"))
+        prior_px = prior.get("max_pixels")
+        prior_mode = prior.get("read_mode", "causal")
+        prior_rat = prior.get("rationale", "off")
+        if ((prior_px is not None and int(prior_px) != args.max_pixels) or prior_mode != args.read_mode
+                or prior_rat != args.rationale):
             raise SystemExit(
-                f"{out_summary} was scored at max_pixels={prior_px}, this run asks for {args.max_pixels}. "
-                f"Pass --out-tag (e.g. --out-tag px{args.max_pixels}) so cached rows are not mixed."
+                f"{out_summary} was scored at max_pixels={prior_px}, read_mode={prior_mode}, rationale={prior_rat}; "
+                f"this run asks for {args.max_pixels}, {args.read_mode}, {args.rationale}. "
+                "Pass --out-tag so cached rows are not mixed."
             )
+    if args.rationale != "off" and (args.read_mode != "causal" or args.with_base):
+        raise SystemExit("--rationale needs --read-mode causal and no --with-base")
 
     apply_vdm_overlay(args.vdm_code)
     if args.vdm_code not in sys.path:
@@ -326,6 +347,9 @@ def main() -> None:
     model.processor.image_processor.max_pixels = args.max_pixels
     model.backbone = PeftModel.from_pretrained(model.backbone, lora_dir).eval()
     model.backbone.to(device="cuda", dtype=torch.bfloat16)
+
+    model.read_mode = args.read_mode
+    print(f"[LOAD] read mode: {args.read_mode}", flush=True)
 
     feature_fn = None
     if head_needs_residual(calibrator_head) and not args.no_residual:
@@ -368,6 +392,13 @@ def main() -> None:
         print(f"[EVAL] re-scoring {len(stale):,} cached trained rows that lack residual features", flush=True)
 
     tags = ("base", "trained") if args.with_base else ("trained",)
+    prep_kw: dict[str, Any] = {}
+    rationale_stats: dict[str, Any] = {}
+    if args.rationale != "off":
+        from vdm.training.rlcd import fill_rationales, native_opener
+
+        prep_kw = {"reason": True, "opener": native_opener(model.processor)}
+        print(f"[RATIONALE] {args.rationale}, <= {args.rationale_max_tokens} tokens, opener={prep_kw['opener']!r}", flush=True)
 
     def _run_group(group):
         return model.run_group(group)
@@ -381,6 +412,14 @@ def main() -> None:
             f"[BENCH:{bench_name}] {len(items):,} items across {len(groups):,} groups",
             flush=True,
         )
+        rationales = None
+        if args.rationale != "off":
+            rationales, rationale_stats[bench_name] = fill_rationales(
+                model, items, os.path.join(eval_dir, f"rationales_paper_{bench_name}.jsonl"), tag=lora_dir,
+                decode=args.rationale, max_new_tokens=args.rationale_max_tokens,
+                opener=prep_kw["opener"], batch_size=args.gen_batch,
+            )
+            print(f"[RATIONALE] {bench_name}: {rationale_stats[bench_name]}", flush=True)
         t0 = time.time()
         with open(out_jsonl, "a", encoding="utf-8") as fh:
             for g_idx, ((image_path, shared_ctx), rows) in enumerate(groups.items(), start=1):
@@ -395,13 +434,14 @@ def main() -> None:
                         "qtype": it["qtype"],
                         "instruction": it["instruction"],
                         "candidates": it.get("candidates"),
+                        **({"rationale": rationales.get(it["item_id"], "")} if rationales is not None else {}),
                     }
                     for it in rows
                 ]
                 with Image.open(image_path) as im:
                     image = im.convert("RGB")
                 with torch.inference_mode():
-                    group = model.prepare_group(image, questions, shared_context=shared_ctx)
+                    group = model.prepare_group(image, questions, shared_context=shared_ctx, **prep_kw)
                     outputs = {}
                     if need.get("base"):
                         with model.backbone.disable_adapter():
@@ -501,6 +541,9 @@ def main() -> None:
     payload = {
         "lora_dir": lora_dir,
         "max_pixels": args.max_pixels,
+        "read_mode": args.read_mode,
+        "rationale": args.rationale,
+        "rationale_stats": rationale_stats or None,
         "ship_gates_passed": gates_ok,
         "benchmarks": results,
     }

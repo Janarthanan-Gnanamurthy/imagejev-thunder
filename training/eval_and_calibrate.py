@@ -72,12 +72,16 @@ def _score_split(
     max_items: int = 0,
     feature_fn=None,
     feature_version: int | None = None,
+    prep_kw: dict[str, Any] | None = None,
+    rationales: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Score ``items`` and append prediction rows to ``out_jsonl`` (resumable).
 
     With ``feature_fn`` set, trained rows also carry calibrator ``features``
     (``feature_fn(out)`` -> ``[N, d]``) tagged ``feat_v``; cached trained rows
-    without matching features are scored again.
+    without matching features are scored again. With ``rationales`` (RLCD
+    mode) each question is read after its own rationale; ``prep_kw`` carries
+    ``reason``/``opener`` to ``prepare_group``.
     """
     if max_items > 0:
         items = items[:max_items]
@@ -129,6 +133,7 @@ def _score_split(
                     "qtype": it["qtype"],
                     "instruction": it["instruction"],
                     "candidates": it.get("candidates"),
+                    **({"rationale": rationales.get(it["item_id"], "")} if rationales is not None else {}),
                 }
                 for it in rows
             ]
@@ -136,7 +141,7 @@ def _score_split(
                 image = im.convert("RGB")
 
             with torch.inference_mode():
-                group = model.prepare_group(image, questions, shared_context=shared_ctx)
+                group = model.prepare_group(image, questions, shared_context=shared_ctx, **(prep_kw or {}))
                 outputs = {}
                 if need.get("base"):
                     with model.backbone.disable_adapter():
@@ -270,18 +275,45 @@ def main() -> None:
         help="Write to eval_<tag>/, calibrator_<tag>.json and eval_summary_<tag>.json so a probe run "
         "(e.g. another --max-pixels) neither reuses nor overwrites the main eval.",
     )
+    ap.add_argument(
+        "--read-mode",
+        choices=("causal", "bidirectional"),
+        default="causal",
+        help="How the model reads each prompt. bidirectional = two-way through the full-attention "
+        "layers, the H2O-Lightning default for a model trained with two-way steps.",
+    )
+    ap.add_argument(
+        "--rationale",
+        choices=("off", "greedy", "sample"),
+        default="off",
+        help="RLCD read: the model writes one rationale per question (greedy or sampled at T=1), then "
+        "the option letters are read after it. Rationales are cached in eval_<tag>/rationales_<split>.jsonl.",
+    )
+    ap.add_argument("--rationale-max-tokens", type=int, default=256)
+    ap.add_argument("--gen-batch", type=int, default=32, help="Questions per generate() call in rationale mode.")
     args = ap.parse_args()
     suffix = f"_{args.out_tag}" if args.out_tag else ""
 
-    # Cached predictions do not record resolution: refuse to mix them across --max-pixels.
+    # Cached predictions record neither resolution, read mode nor rationale mode: refuse to mix them.
     prior_summary = os.path.join(args.run_dir, f"eval_summary{suffix}.json")
     if os.path.isfile(prior_summary):
-        prior_px = json.load(open(prior_summary, encoding="utf-8")).get("max_pixels")
-        if prior_px is not None and int(prior_px) != args.max_pixels:
+        prior = json.load(open(prior_summary, encoding="utf-8"))
+        prior_px = prior.get("max_pixels")
+        prior_mode = prior.get("read_mode", "causal")
+        prior_rat = prior.get("rationale", "off")
+        if ((prior_px is not None and int(prior_px) != args.max_pixels) or prior_mode != args.read_mode
+                or prior_rat != args.rationale):
             raise SystemExit(
-                f"{prior_summary} was scored at max_pixels={prior_px}, this run asks for {args.max_pixels}. "
-                f"Pass --out-tag (e.g. --out-tag px{args.max_pixels}) so cached rows are not mixed."
+                f"{prior_summary} was scored at max_pixels={prior_px}, read_mode={prior_mode}, rationale={prior_rat}; "
+                f"this run asks for {args.max_pixels}, {args.read_mode}, {args.rationale}. "
+                "Pass --out-tag so cached rows are not mixed."
             )
+    if args.rationale != "off" and args.read_mode != "causal":
+        raise SystemExit("--rationale reads after a generated rationale, which is one-way: use --read-mode causal")
+    if args.rationale != "off" and not args.skip_base:
+        print("[RATIONALE] base rows are not scored in rationale mode (they would read the adapter's "
+              "rationales); score the run's step_0 adapter for a base-with-rationale number", flush=True)
+        args.skip_base = True
 
     apply_vdm_overlay(args.vdm_code)
     sys.path.insert(0, args.vdm_code)
@@ -319,6 +351,9 @@ def main() -> None:
     model.backbone = PeftModel.from_pretrained(model.backbone, lora_dir).eval()
     model.backbone.to(device="cuda", dtype=torch.bfloat16)
 
+    model.read_mode = args.read_mode
+    print(f"[LOAD] read mode: {args.read_mode}", flush=True)
+
     feature_fn = None
     if not args.no_residual:
         layers = tuple(int(i) for i in (rules.get("residual_layers") or RESIDUAL_LAYERS))
@@ -334,10 +369,35 @@ def main() -> None:
     calib_preds_path = os.path.join(eval_dir, "calib_preds.jsonl")
     lockbox_preds_path = os.path.join(eval_dir, "lockbox_preds.jsonl")
 
+    prep_kw: dict[str, Any] = {}
+    rationale_stats: dict[str, Any] = {}
+
+    def _rationales(split: str, items: list[dict[str, Any]], cap: int):
+        if args.rationale == "off":
+            return None
+        from vdm.training.rlcd import fill_rationales
+
+        chosen = items[:cap] if cap > 0 else items
+        got, stats = fill_rationales(
+            model, chosen, os.path.join(eval_dir, f"rationales_{split}.jsonl"), tag=lora_dir,
+            decode=args.rationale, max_new_tokens=args.rationale_max_tokens,
+            opener=prep_kw["opener"], batch_size=args.gen_batch,
+        )
+        rationale_stats[split] = stats
+        print(f"[RATIONALE] {split}: {stats}", flush=True)
+        return got
+
+    if args.rationale != "off":
+        from vdm.training.rlcd import native_opener
+
+        prep_kw = {"reason": True, "opener": native_opener(model.processor)}
+        print(f"[RATIONALE] {args.rationale}, <= {args.rationale_max_tokens} tokens, opener={prep_kw['opener']!r}", flush=True)
+
     # 1. Score calibration split (trained LoRA only — base doesn't need calibration)
     calib_rows = _score_split(
         model, "calib", calib_items, calib_preds_path, score_base=False, max_items=args.max_calib,
         feature_fn=feature_fn, feature_version=FEATURE_VERSION,
+        prep_kw=prep_kw, rationales=_rationales("calib", calib_items, args.max_calib),
     )
     trained_calib = [r for r in calib_rows if r["model"] == "trained"]
 
@@ -373,6 +433,8 @@ def main() -> None:
         max_items=args.max_lockbox,
         feature_fn=feature_fn,
         feature_version=FEATURE_VERSION,
+        prep_kw=prep_kw,
+        rationales=_rationales("lockbox", lockbox_items, args.max_lockbox),
     )
     base_lb = [r for r in lockbox_rows if r["model"] == "base"]
     trained_lb = [r for r in lockbox_rows if r["model"] == "trained"]
@@ -383,6 +445,9 @@ def main() -> None:
     summary = {
         "lora_dir": lora_dir,
         "max_pixels": args.max_pixels,
+        "read_mode": args.read_mode,
+        "rationale": args.rationale,
+        "rationale_stats": rationale_stats or None,
         "calibrator_file": calib_out,
         "calib_internal": fitted["measured"],
         "calibrator_kind": head.get("kind"),

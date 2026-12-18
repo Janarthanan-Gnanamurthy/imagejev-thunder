@@ -2,6 +2,8 @@
 # --routine paper is the original loop. --routine lightning adds the release
 # process (sealed rules, dedup, curriculum with replay, two-way attention,
 # post-hoc calibration) and still trains the selected variant's loss.
+# Variants rlcd / rlcd_log are RLCD stage 1 (vdm.training.rlcd): sampled
+# rationales, a proper-score reward on the readout after each one.
 """Train one variant of the visual decision model.
 
 Variants (plan 8.1).  They differ only in which loss terms are active and which
@@ -54,6 +56,12 @@ VARIANTS = {
                     use_masked=False, readout="lm", lm_loss="cand_brier"),
     "c_ce_perm": dict(lambda_a=0.0, lambda_r=0.0, lambda_c=0.0, unknown_slot=False,
                       use_masked=False, readout="lm", lm_loss="cand_ce", permute_options=True),
+    # RLCD stage 1 (OpenJev-RLCD v1, arXiv 2609.38850): M sampled rationales per
+    # question, reward = a proper score of the readout after each, pathwise.
+    "rlcd": dict(lambda_a=0.0, lambda_r=0.0, lambda_c=0.0, unknown_slot=False,
+                 use_masked=False, readout="lm", lm_loss="rlcd", rlcd_score="brier"),
+    "rlcd_log": dict(lambda_a=0.0, lambda_r=0.0, lambda_c=0.0, unknown_slot=False,
+                     use_masked=False, readout="lm", lm_loss="rlcd", rlcd_score="log"),
 }
 
 
@@ -66,6 +74,11 @@ class Cfg:
     readout: str = "head"          # "head" = decision head, "lm" = answer SFT
     lm_loss: str = "full"          # with readout "lm": full | cand_ce | cand_brier
     option_token_ids: object = None
+
+
+def _raw_items(batch: list[dict]) -> list[dict]:
+    """RLCD batches stay raw items: their rationales are sampled inside the step."""
+    return batch
 
 
 def set_seed(s: int) -> None:
@@ -209,6 +222,10 @@ def main():
                     help="json report with lockbox by_type accuracies and optional gaps")
     ap.add_argument("--reference_scores", default=None,
                     help="previous candidate's lockbox by_type report, for the regression veto")
+    ap.add_argument("--rlcd_samples", type=int, default=4, help="rationales per question (paper M = 4)")
+    ap.add_argument("--rlcd_max_rationale", type=int, default=256, help="rationale token cap (paper <= 256)")
+    ap.add_argument("--rlcd_gen_batch", type=int, default=32, help="sequences per generate() call")
+    ap.add_argument("--rlcd_micro", type=int, default=4, help="(question, rationale) rows per backward pass")
     args = ap.parse_args()
 
     set_seed(args.seed)
@@ -270,12 +287,19 @@ def main():
         print(f"variant={args.variant}  train items={len(items)}", flush=True)
 
     m = build_model(args)
-    if m.is_hybrid and args.attention_mode != "causal":
-        # Two-way steps cannot reach linear-attention layers; recorded in the saved config.
-        print(f"attention_mode {args.attention_mode} -> causal: {args.model} is a hybrid "
-              "(linear-attention) tower", flush=True)
+    rlcd = cfg.lm_loss == "rlcd"
+    if rlcd and args.attention_mode != "causal":
+        # rationales are generated left to right; the readout reads them the same way
+        print(f"attention_mode {args.attention_mode} -> causal: RLCD reads after a generated rationale", flush=True)
         args.attention_mode = "causal"
+    two_way_checked = args.attention_mode == "causal"
     m.processor.image_processor.max_pixels = args.max_pixels
+    if rlcd:
+        from vdm.training import rlcd as rlcd_lib
+        opener = rlcd_lib.native_opener(m.processor)
+        rlcd_coll = Collator(m.processor, m.tokenizer, m.image_token_id, reason=True, opener=opener)
+        print(f"RLCD stage 1: score={spec['rlcd_score']} M={args.rlcd_samples} "
+              f"rationale<={args.rlcd_max_rationale} tokens, opener={opener!r}", flush=True)
     cfg.option_token_ids = m.option_token_ids
     if cfg.readout == "lm":
         m.keep_full_lm_logits = True
@@ -292,9 +316,10 @@ def main():
             sampler = ShuffleBatchSampler(len(stage_items), args.batch_size, seed=stage_seed)
         else:
             sampler = PairedSampler(stage_items, args.batch_size, seed=stage_seed)
-        coll = Collator(m.processor, m.tokenizer, m.image_token_id,
-                        with_unknown_slot=spec["unknown_slot"],
-                        permute_options=spec.get("permute_options", False))
+        coll = _raw_items if rlcd else Collator(
+            m.processor, m.tokenizer, m.image_token_id,
+            with_unknown_slot=spec["unknown_slot"],
+            permute_options=spec.get("permute_options", False))
         dl = DataLoader(ds, batch_sampler=sampler, collate_fn=coll,
                         num_workers=args.num_workers, pin_memory=True,
                         persistent_workers=args.num_workers > 0 and args.routine == "paper")
@@ -319,6 +344,11 @@ def main():
     logf = open(os.path.join(args.out, "train_log.jsonl"), "w")
     m.backbone.train()
     m.heads.train()
+    if rlcd:
+        # a fresh LoRA starts at zero, so step_0 is the base model: score it with
+        # rationales to separate what reasoning gives from what RLCD training gives
+        checkpoint.save(m, os.path.join(args.out, "step_0"),
+                        cfg={**vars(args), **spec, "step": 0, "trainable_params": n_tr})
 
     step = 0
     t0 = time.time()
@@ -345,23 +375,47 @@ def main():
                 mode = args.attention_mode
                 if mode == "both":
                     mode = "bidirectional" if attention_rng.random() < 0.5 else "causal"
-
-                out = m.forward_train(
-                    pixel_values=batch["pixel_values"].to(m.device_str, m.backbone.dtype),
-                    image_grid_thw=batch["image_grid_thw"].to(m.device_str),
-                    input_ids=batch["input_ids"].to(m.device_str),
-                    position_ids=None,
-                    attention_mask=batch["attention_mask"].to(m.device_str),
-                    readout_index=batch["readout_index"],
-                    qtypes=batch["qtypes"], n_options=batch["n_options"],
-                    attention_mode=mode,
-                )
-                loss, parts = total_loss(out, batch, cfg)
-                (loss / args.accum).backward()
-                if (step + 1) % args.accum == 0:
+                if rlcd:
+                    parts = rlcd_lib.stage1_step(
+                        m, batch, rlcd_coll, n_samples=args.rlcd_samples,
+                        max_new_tokens=args.rlcd_max_rationale, score=spec["rlcd_score"],
+                        opener=opener, gen_batch=args.rlcd_gen_batch, micro_batch=args.rlcd_micro)
                     torch.nn.utils.clip_grad_norm_(trainable, 1.0)
                     opt.step()
                     opt.zero_grad(set_to_none=True)
+                elif not two_way_checked:
+                    # once, before any two-way step counts: refuse a silently one-way run
+                    if not m.two_way_takes_effect(
+                        batch["pixel_values"].to(m.device_str, m.backbone.dtype),
+                        batch["image_grid_thw"].to(m.device_str),
+                        batch["input_ids"].to(m.device_str),
+                        batch["attention_mask"].to(m.device_str),
+                    ):
+                        raise RuntimeError(
+                            "two-way attention left the readout unchanged: this transformers build "
+                            "ignores the mask. Fix it or train with --attention_mode causal."
+                        )
+                    print(f"two-way attention check passed ({'hybrid: full-attention layers only' if m.is_hybrid else 'all layers'})",
+                          flush=True)
+                    two_way_checked = True
+
+                if not rlcd:
+                    out = m.forward_train(
+                        pixel_values=batch["pixel_values"].to(m.device_str, m.backbone.dtype),
+                        image_grid_thw=batch["image_grid_thw"].to(m.device_str),
+                        input_ids=batch["input_ids"].to(m.device_str),
+                        position_ids=None,
+                        attention_mask=batch["attention_mask"].to(m.device_str),
+                        readout_index=batch["readout_index"],
+                        qtypes=batch["qtypes"], n_options=batch["n_options"],
+                        attention_mode=mode,
+                    )
+                    loss, parts = total_loss(out, batch, cfg)
+                    (loss / args.accum).backward()
+                    if (step + 1) % args.accum == 0:
+                        torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+                        opt.step()
+                        opt.zero_grad(set_to_none=True)
 
                 for k, v in parts.items():
                     running[k] = running.get(k, 0.0) + v

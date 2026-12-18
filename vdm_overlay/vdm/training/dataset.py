@@ -20,7 +20,7 @@ import torch
 from PIL import Image
 from torch.utils.data import Dataset, Sampler
 
-from vdm.models.prompts import CLAIM_OPTIONS, prefix_text, suffix_text
+from vdm.models.prompts import CLAIM_OPTIONS, prefix_text, readout_text, suffix_text
 
 CLAIM_LABELS = ["supported", "contradicted", "not_determined"]
 
@@ -121,7 +121,7 @@ class Collator:
 
     def __init__(self, processor, tokenizer, image_token_id: int, k_max: int = 16,
                  with_unknown_slot: bool = False, max_len: int = 1400,
-                 permute_options: bool = False):
+                 permute_options: bool = False, reason: bool = False, opener: str = ""):
         self.processor = processor
         self.tokenizer = tokenizer
         self.image_token_id = image_token_id
@@ -131,6 +131,9 @@ class Collator:
         # Option-order augmentation: each item is shown in a fresh random order
         # with its label moved along, so the order carries no information.
         self.permute_options = permute_options
+        # RLCD readout: each item carries its sampled "rationale", read after it
+        self.reason = reason
+        self.opener = opener
 
     def __call__(self, batch: list[dict]) -> dict:
         texts, images = [], []
@@ -146,7 +149,12 @@ class Collator:
                     it["candidates"] = opts
             if self.with_unknown_slot and it["qtype"] == "choice":
                 opts = opts + ["none of the above / cannot be determined"]
-            txt = prefix_text(it["shared_context"]) + suffix_text(it["instruction"], opts, it["qtype"])
+            if self.reason:
+                txt = (prefix_text(it["shared_context"], reason=True)
+                       + suffix_text(it["instruction"], opts, it["qtype"], reason=True, opener=self.opener)
+                       + readout_text(it.get("rationale", "")))
+            else:
+                txt = prefix_text(it["shared_context"]) + suffix_text(it["instruction"], opts, it["qtype"])
             texts.append(txt)
             with Image.open(it["image_path"]) as im:
                 images.append(im.convert("RGB"))

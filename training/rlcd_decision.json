@@ -1,0 +1,15 @@
+{
+  "_doc": "Pre-declared rule for adopting RLCD. Committed before any RLCD result exists; compare_rlcd.py prints its sha256 so a later edit is visible. Candidate = RLCD stage 1 with rationales; control = the CE direct scorer trained on the same questions, same steps and seed. Each arm is scored with its own calibrator (fit on calib, never the lockbox).",
+  "split": "lockbox",
+  "calibrated": true,
+  "cov_max_error": 0.05,
+  "bootstrap_resamples": 2000,
+  "bootstrap_seed": 0,
+  "adopt_if_all": {
+    "brier_delta_ci95_upper_below": 0.0,
+    "cov_gain_at_least": 0.05,
+    "accuracy_not_significantly_worse_p": 0.05,
+    "paper_benchmark_max_accuracy_drop": 0.01
+  },
+  "reported_not_gated": ["generation seconds per item", "rationale length", "AURC", "NLL", "ECE"]
+}

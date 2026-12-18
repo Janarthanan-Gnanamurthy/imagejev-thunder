@@ -46,8 +46,10 @@ attention with a recurrent state, no DeepStack):
   tower. `run_full_batch` runs each full sequence through the model's own
   forward instead, right-padded, and reads at each row's last real token.
   `run_group` picks the right path for either kind of tower.
-* Two-way attention cannot reach the linear-attention layers, which are causal
-  by construction, so `forward_train` accepts only causal mode on a hybrid tower.
+* Two-way attention reaches only the full-attention layers (one in four); the
+  linear-attention layers read left to right. `forward_train` therefore passes
+  one mask per layer type, which is how H2O-Lightning-4B reads and was trained.
+  `two_way_takes_effect` checks that the installed transformers honours it.
 """
 from __future__ import annotations
 
@@ -65,6 +67,7 @@ from .prompts import (
     LETTERS,
     option_token_strings,
     prefix_text,
+    readout_text,
     split_ids,
     suffix_text,
 )
@@ -179,6 +182,8 @@ class VDM(nn.Module):
         # language-tower layer indices whose readout residual the execution
         # paths return as out["residual"] (for the calibrator); None = off
         self.capture_layers: tuple[int, ...] | None = None
+        # how run_group reads a prompt: "causal" (one-way) or "bidirectional" (two-way)
+        self.read_mode = "causal"
 
     @property
     def option_token_ids(self) -> torch.Tensor:
@@ -228,15 +233,19 @@ class VDM(nn.Module):
         image,
         questions: Sequence[dict],
         shared_context: str = "",
+        reason: bool = False,
+        opener: str = "",
     ) -> PreparedGroup:
         """Tokenize one image (or a list of images) with N questions into a
         prefix + N suffixes.
 
         `questions` entries need `instruction`, `candidates` (or qtype "claim")
         and `qtype`; `list_options=False` leaves the option lines out.
+        `reason=True` is the RLCD prompt: each question's `rationale` is written
+        into the assistant turn before "Answer:", as the training collator does.
         """
         images = list(image) if isinstance(image, (list, tuple)) else [image]
-        pre_txt = prefix_text(shared_context, n_images=len(images))
+        pre_txt = prefix_text(shared_context, n_images=len(images), reason=reason)
         # The processor expands <|image_pad|> to the real number of visual
         # tokens; we run it on the prefix text alone so the expansion is shared.
         enc = self.processor(text=[pre_txt], images=images, return_tensors="pt")
@@ -255,7 +264,10 @@ class VDM(nn.Module):
                     else list(q["candidates"]))
             if len(opts) > K_MAX:
                 raise ValueError(f"{len(opts)} options exceeds K_MAX={K_MAX}; reject, do not truncate")
-            suf_txt = suffix_text(q["instruction"], opts, q["qtype"], q.get("list_options", True))
+            suf_txt = suffix_text(q["instruction"], opts, q["qtype"], q.get("list_options", True),
+                                  reason=reason, opener=opener)
+            if reason:
+                suf_txt += readout_text(q.get("rationale", ""))
             suf = self.tokenizer(suf_txt, add_special_tokens=False)["input_ids"]
             suffix_ids.append(torch.tensor(suf, dtype=torch.long))
             qtypes.append(q["qtype"])
@@ -308,13 +320,20 @@ class VDM(nn.Module):
     def _readout(self, hidden_last: torch.Tensor, qtypes: Sequence[str], n_options: Sequence[int]):
         """Turn the readout-position hidden state into logits for each output type."""
         out: dict[str, torch.Tensor] = {}
-        lm_logits = self.lm_head(hidden_last.to(self.dtype))
-        option_ids = self._option_ids.to(lm_logits.device)    # differs under a split device_map
-        out["lm_option_logits"] = lm_logits.index_select(-1, option_ids).float()
+        head = self.lm_head
+        option_ids = self._option_ids.to(head.weight.device)   # differs under a split device_map
+        # Option logits in float32 from the K_MAX option rows of the LM head: a bf16
+        # head rounds a logit of 20 by up to ~0.08, which the calibrator then fits.
+        # H2O-Lightning serves its output head in float32 for the same reason.
+        rows = head.weight.index_select(0, option_ids).float()
+        opt = hidden_last.to(rows.device).float() @ rows.T
+        if getattr(head, "bias", None) is not None:
+            opt = opt + head.bias.index_select(0, option_ids).float()
+        out["lm_option_logits"] = opt
         if self.keep_full_lm_logits:
             # answer-SFT trains the LM head over the whole vocabulary, not over
             # a pre-restricted option set; the restriction belongs at readout.
-            out["lm_logits"] = lm_logits
+            out["lm_logits"] = head(hidden_last.to(self.dtype))
         if self.heads is not None:
             h = self.heads(hidden_last.float())
             out.update({k: v.float() for k, v in h.items()})
@@ -376,19 +395,25 @@ class VDM(nn.Module):
 
     # =============================== paths ================================= #
     def run_group(self, g: PreparedGroup) -> dict[str, torch.Tensor]:
-        """The fastest exact path for this tower: what the eval scripts call."""
-        if self.is_hybrid:
-            return self.run_full_batch(g)
+        """The fastest exact path for this tower and `read_mode`: what the eval scripts call.
+
+        A two-way read needs the whole prompt in one forward, so it cannot share a
+        prefix either (H2O: "does not share a record through the prefix cache").
+        """
+        if self.is_hybrid or self.read_mode != "causal":
+            return self.run_full_batch(g, attention_mode=self.read_mode)
         return self.run_prefix_share_batch(g) if g.n_questions > 1 else self.run_independent(g)
 
     @torch.no_grad()
-    def run_full_batch(self, g: PreparedGroup, chunk: int = 8) -> dict[str, torch.Tensor]:
+    def run_full_batch(self, g: PreparedGroup, chunk: int = 8,
+                       attention_mode: str = "causal") -> dict[str, torch.Tensor]:
         """Each question as its own full sequence through the model's own forward,
         `chunk` rows at a time, right-padded and read at each row's last real token.
 
-        The image is re-encoded on every row. Causal layers never see the pad
-        columns that follow the readout, so this is exact for any tower,
-        including linear-attention layers with a recurrent state.
+        The image is re-encoded on every row. Pad columns follow the readout and
+        are masked as keys, so neither a causal nor a two-way read sees them; this
+        is exact for any tower, including linear-attention layers with a recurrent
+        state.
         """
         pad_id = self.tokenizer.pad_token_id or self.tokenizer.eos_token_id
         px = g.pixel_values.to(self.device_str, self.dtype)
@@ -413,7 +438,7 @@ class VDM(nn.Module):
                 readout_index=lens - 1,
                 qtypes=[g.qtypes[i] for i in rows],
                 n_options=[g.n_options[i] for i in rows],
-                attention_mode="causal",
+                attention_mode=attention_mode,
                 capture_layers=self.capture_layers,
             ))
         out: dict = {}
@@ -653,12 +678,9 @@ class VDM(nn.Module):
         loss.
         """
         mm_token_type_ids = (input_ids == self.image_token_id).to(torch.int32)
-        mask = attention_mask
-        if attention_mode == "bidirectional" and self.is_hybrid:
-            raise ValueError(
-                "two-way attention cannot reach a hybrid tower's linear-attention layers, which are "
-                "causal by construction; train with --attention_mode causal"
-            )
+        mask = full = attention_mask
+        if attention_mode == "bidirectional" and attention_mask is None:
+            attention_mask = torch.ones_like(input_ids)
         if attention_mode == "bidirectional":
             # Compute 3-D M-RoPE position_ids from the 2-D padding mask BEFORE
             # expanding attention_mask to a 4-D bidirectional mask, since
@@ -678,7 +700,12 @@ class VDM(nn.Module):
                         image_grid_thw=image_grid_thw,
                         attention_mask=attention_mask,
                     )
-            mask = _bidirectional_additive(attention_mask, self.dtype)
+            full = _bidirectional_additive(attention_mask, self.dtype)
+            # A hybrid tower takes one mask per layer type: two-way for its full-attention
+            # layers, the 2-D padding mask for its linear-attention layers, which read left
+            # to right whatever the mask says. This is the H2O-Lightning reading: "its
+            # full-attention layers see the whole prompt".
+            mask = {"full_attention": full, "linear_attention": attention_mask} if self.is_hybrid else full
         handles = []
         captured: dict[int, torch.Tensor] = {}
         if capture_layers:
@@ -693,7 +720,7 @@ class VDM(nn.Module):
 
                 handles.append(layers[index].register_forward_hook(_hook))
         try:
-            with _bidirectional_modules(self.vl_model.language_model, mask, attention_mode == "bidirectional"):
+            with _bidirectional_modules(self.vl_model.language_model, full, attention_mode == "bidirectional"):
                 out = self.vl_model(
                     input_ids=input_ids,
                     pixel_values=pixel_values,
@@ -714,6 +741,27 @@ class VDM(nn.Module):
             pieces = [captured[index][torch.arange(h.shape[0], device=h.device), idx] for index in capture_layers]
             result["residual"] = torch.cat(pieces, dim=-1)
         return result
+
+    @torch.no_grad()
+    def two_way_takes_effect(self, pixel_values, image_grid_thw, input_ids, attention_mask) -> bool:
+        """True when a two-way forward changes this batch's readout.
+
+        Guards against a transformers build that silently ignores the mask (the
+        run would then train one-way while its config says two-way). Runs in eval
+        mode so LoRA dropout cannot fake a difference.
+        """
+        was = self.backbone.training
+        self.backbone.eval()
+        try:
+            kw = dict(pixel_values=pixel_values, image_grid_thw=image_grid_thw, input_ids=input_ids,
+                      position_ids=None, attention_mask=attention_mask,
+                      readout_index=attention_mask.sum(-1) - 1,
+                      qtypes=["choice"] * input_ids.shape[0], n_options=[K_MAX] * input_ids.shape[0])
+            one_way = self.forward_train(**kw, attention_mode="causal")["lm_option_logits"]
+            two_way = self.forward_train(**kw, attention_mode="bidirectional")["lm_option_logits"]
+        finally:
+            self.backbone.train(was)
+        return bool((one_way - two_way).abs().max() > 1e-3)
 
     # --------------------------- misc utilities ---------------------------- #
     @contextlib.contextmanager

@@ -1,7 +1,11 @@
 """Colab L4 training launcher for imagejev-thunder (Qwen3-VL-4B-Instruct LoRA).
 
+`--variant rlcd` (or rlcd_log) is RLCD stage 1: the model writes M rationales per
+question and is trained on a proper score of its readout after each. See RLCD.md.
+
 `--model Qwen/Qwen3.5-4B` trains the hybrid tower instead. LoRA then also covers its
-Gated DeltaNet projections, and two-way attention steps become causal (train.py says so).
+Gated DeltaNet projections, and two-way steps reach its full-attention layers only, as
+H2O-Lightning-4B does. train.py checks once that two-way actually changes the readout.
 
 Wraps `vdm.training.train --variant a2 --routine lightning` with:
 - Automatic staging from Google Drive tar shards -> local NVMe SSD (fast DataLoader)
@@ -126,7 +130,11 @@ def main() -> None:
         default=[],
         help="Optional additional eval JSONLs (e.g. GQA val / SNLI-VE test) to screen against.",
     )
-    ap.add_argument("--variant", default="a2", choices=("a2", "c_ce", "c_ce_perm", "c_brier", "b2"))
+    ap.add_argument("--variant", default="a2", choices=("a2", "c_ce", "c_ce_perm", "c_brier", "b2", "rlcd", "rlcd_log"))
+    ap.add_argument("--rlcd-samples", type=int, default=4, help="RLCD: rationales per question (paper M = 4).")
+    ap.add_argument("--rlcd-max-rationale", type=int, default=256, help="RLCD: rationale token cap.")
+    ap.add_argument("--rlcd-gen-batch", type=int, default=32, help="RLCD: sequences per generate() call.")
+    ap.add_argument("--rlcd-micro", type=int, default=4, help="RLCD: (question, rationale) rows per backward.")
     ap.add_argument("--routine", default="lightning", choices=("lightning", "paper"))
     ap.add_argument("--attention-mode", default="both", choices=("causal", "bidirectional", "both"))
     ap.add_argument("--model", default="Qwen/Qwen3-VL-4B-Instruct")
@@ -270,6 +278,13 @@ def main() -> None:
         cmd.extend(["--lockbox", *lockbox_items])
     if init_ckpt:
         cmd.extend(["--init_ckpt", init_ckpt])
+    if args.variant.startswith("rlcd"):
+        cmd.extend([
+            "--rlcd_samples", str(args.rlcd_samples),
+            "--rlcd_max_rationale", str(args.rlcd_max_rationale),
+            "--rlcd_gen_batch", str(args.rlcd_gen_batch),
+            "--rlcd_micro", str(args.rlcd_micro),
+        ])
 
     print("[TRAIN CMD]\n  " + " \\\n  ".join(cmd), flush=True)
     if args.dry_run:
